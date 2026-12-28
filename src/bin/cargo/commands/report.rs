@@ -6,8 +6,11 @@ use cargo::ops;
 
 use crate::command_prelude::*;
 
+#[cfg(unix)]
+mod build_space;
+
 pub fn cli() -> Command {
-    subcommand("report")
+    let cmd = subcommand("report")
         .about("Generate and display various kinds of reports")
         .after_help(color_print::cstr!(
             "Run `<bright-cyan,bold>cargo help report</>` for more detailed information.\n"
@@ -53,7 +56,20 @@ pub fn cli() -> Command {
                 .about("Reports rebuild reasons from previous sessions (unstable)")
                 .arg_manifest_path()
                 .arg(opt("id", "Session ID to report on").value_name("ID")),
-        )
+        );
+    #[cfg(unix)]
+    let cmd = cmd.subcommand(
+        subcommand("build-space")
+            .hide(true)
+            .about("Report regular-file usage in idle Cargo output directories (experimental)")
+            .arg_manifest_path()
+            .arg(
+                opt("limit-bytes", "Report allocated bytes above this budget")
+                    .value_name("BYTES")
+                    .value_parser(clap::value_parser!(u64)),
+            ),
+    );
+    cmd
 }
 
 pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
@@ -83,6 +99,17 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             let ws = args.workspace(gctx).ok();
             let opts = sessions_opts(args)?;
             ops::report_sessions(gctx, ws.as_ref(), opts)?;
+            Ok(())
+        }
+        #[cfg(unix)]
+        Some(("build-space", args)) => {
+            let ws = args.workspace(gctx)?;
+            let report = build_space::render(
+                ws.build_dir().as_path_unlocked(),
+                ws.target_dir().as_path_unlocked(),
+                args.get_one::<u64>("limit-bytes").copied(),
+            )?;
+            drop_println!(gctx, "{}", report);
             Ok(())
         }
         Some(("rebuilds", args)) => {
