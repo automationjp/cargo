@@ -57,3 +57,23 @@ extracts the tree or runs package code. A duplicate matching member, wrong
 checksum, or missing pack aborts publication. Successful import can be a
 partial set. Use the inventory command to identify remaining gaps before
 the full check. Keep the original bundles and notices with their sources.
+
+## Importing a Rust-Runtime registry archive
+
+Use the SHA-256 of the complete compressed archive from the approved release
+record. Supply a new output path. The numbered pack command above is unchanged.
+
+```sh
+python3 -B tools/build-space/collect_packs.py --runtime-archive \
+    /bundle/Rust-Runtime-registry-20261228.tar.gz "$ARCHIVE_SHA256" \
+    /scratch/runtime-import >runtime-matches.tsv
+python3 -B tools/build-space/offline.py \
+    /other/cache /scratch/runtime-import >missing.sha256
+```
+
+Only exact `registry/<name>-<version>.crate` and `./registry/<name>-<version>.crate`
+members from Cargo.lock are considered. The collector ignores nested paths and
+the registry index. It verifies the outer SHA-256 and each selected payload.
+A duplicate across the two prefixes, a matching link, a checksum mismatch, or
+a damaged gzip stream prevents publication. The match list can overlap an
+existing cache. Use the combined inventory to count distinct locked packages.

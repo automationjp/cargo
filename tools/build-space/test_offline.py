@@ -1,8 +1,10 @@
+import gzip
 import hashlib
 import io
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 import tarfile
 from tempfile import TemporaryDirectory
@@ -127,6 +129,78 @@ fixture = "=1.0.0"
             with self.assertRaisesRegex(ValueError, "checksum mismatch|duplicate member"):
                 collect_packs.collect(self.lock, manifest, pin, self.out)
             self.assertFalse(self.out.exists())
+
+    def runtime_pack(self, names, *, symlink=False, data=None):
+        archive = self.root / "registry.tar.gz"
+        payload = self.archive.read_bytes() if data is None else data
+        with tarfile.open(archive, "w:gz") as bundle:
+            for name in names:
+                item = tarfile.TarInfo(name + self.archive.name)
+                if symlink:
+                    item.type = tarfile.SYMTYPE
+                    item.linkname = "outside"
+                    bundle.addfile(item)
+                else:
+                    item.size = len(payload)
+                    bundle.addfile(item, io.BytesIO(payload))
+        return archive
+
+    def run_collector(self, source, *, runtime=True, pin=None, success=True):
+        result = subprocess.run([
+            sys.executable, "-B", collect_packs.__file__, "--lock", self.lock,
+            *(["--runtime-archive"] if runtime else []),
+            source, pin or offline.sha256(source), self.out,
+        ], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0 if success else 2, result.stderr)
+        if success:
+            self.assertEqual((self.out / self.archive.name).read_bytes(), self.archive.read_bytes())
+        else:
+            self.assertFalse(self.out.exists())
+            self.assertEqual(result.stdout, "")
+        return result
+
+    def test_numbered_pack_cli_stays_compatible(self):
+        manifest, pin = self.pack()
+        result = self.run_collector(manifest, runtime=False, pin=pin)
+        self.assertEqual(result.stdout, f"registry-01.tar\t{self.archive.name}\n")
+
+    def test_runtime_only_accepts_direct_members(self):
+        ignored = ["", "/registry/", "././registry/", "registry//", "registry/./",
+                   "registry/../", "./registry/index/", "other/registry/"]
+        self.run_collector(self.runtime_pack(ignored), success=False)
+        for prefix in ("registry/", "./registry/"):
+            source = self.runtime_pack(ignored + [prefix])
+            result = self.run_collector(source)
+            self.assertEqual(result.stdout, f"{source.name}\t{self.archive.name}\n")
+            self.assertEqual(list(self.out.iterdir()), [self.out / self.archive.name])
+            (self.out / self.archive.name).unlink()
+            self.out.rmdir()
+
+    def test_runtime_rejects_duplicate_or_invalid_payload(self):
+        for kwargs in [
+            dict(names=["registry/", "./registry/"]),
+            dict(names=["registry/"], symlink=True),
+            dict(names=["registry/"], data=b"wrong crate"),
+        ]:
+            with self.subTest(kwargs=kwargs):
+                self.run_collector(self.runtime_pack(**kwargs), success=False)
+
+    def test_runtime_pin_and_gzip_trailer(self):
+        source = self.runtime_pack(["registry/"])
+        self.run_collector(source, pin="0" * 64, success=False)
+        # Even a matching pin must not publish a payload from a truncated stream.
+        source.write_bytes(source.read_bytes()[:-4])
+        self.run_collector(source, success=False)
+
+    def test_runtime_corrupt_tar_after_matching_member(self):
+        source = self.runtime_pack(["registry/"])
+        with tarfile.open(source, "r:gz") as bundle:
+            bundle.getmembers()
+            end = bundle.offset
+        prefix = gzip.decompress(source.read_bytes())[:end]
+        for suffix in (b"", b"x" * 512 + bytes(1024), bytes(1024) + b"x"):
+            source.write_bytes(gzip.compress(prefix + suffix))
+            self.run_collector(source, success=False)
 
     def test_missing(self):
         self.archive.unlink()
