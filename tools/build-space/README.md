@@ -21,8 +21,7 @@ accounting module with file sizes and block counts for four directory layouts
 and three budgets. The full run repeats the same expectations with the
 newly built report subcommand instead of the direct module probe.
 
-For every crates.io
-identity across all targets in Cargo.lock it checks the first supplied archive
+For every crates.io identity across all targets in Cargo.lock it checks the first supplied archive
 of that name against the exact SHA-256. Missing items are emitted in
 sha256sum format (exit 1). Invalid inputs abort the run (exit 2); discard
 partial output. No version substitutions, dependency downloads, or writes to
@@ -36,3 +35,25 @@ workspace, installed native build prerequisites and network isolation.
 Cargo offline mode does not sandbox package build scripts. The work directory
 retains missing.sha256, compiled artifacts and any CLI log for inspection.
 A successful module or staging check alone does not verify the Cargo binary.
+
+
+## Reusing local registry tar packs
+
+If a trusted offline bundle supplies numbered registry tar files next to
+its manifest, import the matching archives into a separate, new directory.
+Pin the manifest SHA-256 independently using the approved bundle revision.
+
+```sh
+python3 -B tools/build-space/collect_packs.py \
+    /bundle/manifest.json "$MANIFEST_SHA256" /scratch/imported >matched.tsv
+python3 -B tools/build-space/offline.py /scratch/imported /other/cache >missing.sha256
+```
+
+The manifest's `files` map must contain `registry-NN.tar` keys with integer
+`bytes` and lowercase `sha256` fields. The collector checks all numbered
+packs, copies only regular files with names exactly matching flat, locked
+`.crate` filenames, and verifies each payload against Cargo.lock. It never
+extracts the tree or runs package code. A duplicate matching member, wrong
+checksum, or missing pack aborts publication. Successful import can be a
+partial set. Use the inventory command to identify remaining gaps before
+the full check. Keep the original bundles and notices with their sources.

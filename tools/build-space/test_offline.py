@@ -8,6 +8,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 
+import collect_packs
 import offline
 
 
@@ -86,6 +87,46 @@ fixture = "=1.0.0"
             CARGO_BUILD_BUILD_DIR=str(self.root / "build"),
         ))
         self.assertEqual(self.lock.read_text(), before)
+
+    def pack(self, data=None, duplicate=False):
+        path = self.root / "registry-01.tar"
+        with tarfile.open(path, "w") as bundle:
+            bundle.addfile(tarfile.TarInfo("../ignored.crate"))
+            for _ in range(2 if duplicate else 1):
+                item = tarfile.TarInfo(self.archive.name)
+                payload = self.archive.read_bytes() if data is None else data
+                item.size = len(payload)
+                bundle.addfile(item, io.BytesIO(payload))
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps({"files": {path.name: {
+            "bytes": path.stat().st_size, "sha256": offline.sha256(path)
+        }}}))
+        return manifest, offline.sha256(manifest)
+
+    def test_collect_pack(self):
+        manifest, pin = self.pack()
+        matches = collect_packs.collect(self.lock, manifest, pin, self.out)
+        self.assertEqual(matches, {"fixture-1.0.0": "registry-01.tar"})
+        self.assertEqual(list(self.out.iterdir()), [self.out / self.archive.name])
+        self.assertEqual((self.out / self.archive.name).read_bytes(), self.archive.read_bytes())
+        with self.assertRaises(FileExistsError):
+            collect_packs.collect(self.lock, manifest, pin, self.out)
+
+    def test_manifest_and_pack_pins(self):
+        manifest, pin = self.pack()
+        with self.assertRaisesRegex(ValueError, "wrong manifest"):
+            collect_packs.collect(self.lock, manifest, "0" * 64, self.out)
+        (self.root / "registry-01.tar").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "invalid registry pack"):
+            collect_packs.collect(self.lock, manifest, pin, self.out)
+        self.assertFalse(self.out.exists())
+
+    def test_wrong_member_or_duplicate(self):
+        for params in ({"data": b"other"}, {"duplicate": True}):
+            manifest, pin = self.pack(**params)
+            with self.assertRaisesRegex(ValueError, "checksum mismatch|duplicate member"):
+                collect_packs.collect(self.lock, manifest, pin, self.out)
+            self.assertFalse(self.out.exists())
 
     def test_missing(self):
         self.archive.unlink()
