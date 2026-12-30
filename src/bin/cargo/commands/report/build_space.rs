@@ -11,7 +11,7 @@ use std::path::Path;
 type FileId = (u64, u64);
 
 struct Usage {
-    allocated: u128,
+    blocks: u64,
     logical: u64,
     links: u64,
     incremental_links: u64,
@@ -38,9 +38,11 @@ impl Inventory {
                 format!("expected a non-symlink directory at {}", root.display()),
             ));
         }
-        let mut pending = vec![(root.to_owned(), metadata, false)];
-        while let Some((dir, metadata, incremental)) = pending.pop() {
-            if !self.directories.insert((metadata.dev(), metadata.ino())) {
+        // Retain just the directory identity while waiting to visit its children.
+        let root_id = (metadata.dev(), metadata.ino());
+        let mut pending = vec![(root.to_owned(), root_id, false)];
+        while let Some((dir, id, incremental)) = pending.pop() {
+            if !self.directories.insert(id) {
                 continue;
             }
             for entry in fs::read_dir(&dir)? {
@@ -49,13 +51,13 @@ impl Inventory {
                 if meta.is_dir() {
                     let path = entry.path();
                     let in_cache = incremental || (build && is_incremental_root(root, &path));
-                    pending.push((path, meta, in_cache));
+                    pending.push((path, (meta.dev(), meta.ino()), in_cache));
                 } else if meta.is_file() {
                     let usage = self
                         .files
                         .entry((meta.dev(), meta.ino()))
                         .or_insert_with(|| Usage {
-                            allocated: u128::from(meta.blocks()) * 512,
+                            blocks: meta.blocks(),
                             logical: meta.len(),
                             links: meta.nlink(),
                             incremental_links: 0,
@@ -95,13 +97,15 @@ pub(super) fn render(build: &Path, target: &Path, limit: Option<u64>) -> io::Res
     let (mut allocated, mut logical, mut incremental, mut exclusive) =
         (0_u128, 0_u128, 0_u128, 0_u128);
     for file in inventory.files.values() {
-        allocated += file.allocated;
+        // Keep the native block count per inode and widen before converting to bytes.
+        let bytes = u128::from(file.blocks) * 512;
+        allocated += bytes;
         logical += u128::from(file.logical);
         if file.incremental_links > 0 {
-            incremental += file.allocated;
+            incremental += bytes;
             // This excludes hard links beyond either root as well.
             if file.incremental_links == file.links {
-                exclusive += file.allocated;
+                exclusive += bytes;
             }
         }
     }
@@ -169,6 +173,29 @@ mod tests {
                     )
                 );
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wide_cache_preserves_sparse_lengths_and_block_counts() -> io::Result<()> {
+        fixture(|dir| {
+            let cache = dir.join("debug/incremental");
+            let mut bytes = 0;
+            for index in 0..32 {
+                let child = cache.join(index.to_string());
+                fs::create_dir_all(&child)?;
+                let path = child.join("data");
+                let file = fs::File::create(&path)?;
+                file.set_len(1024 * 1024)?;
+                bytes += file.metadata()?.blocks() * 512;
+            }
+            assert_eq!(
+                render(dir, &cache, Some(bytes))?,
+                format!(
+                    "allocated_bytes={bytes} logical_bytes=33554432 incremental_bytes={bytes} incremental_exclusive_bytes={bytes} over_budget_bytes=0"
+                )
+            );
             Ok(())
         })
     }
