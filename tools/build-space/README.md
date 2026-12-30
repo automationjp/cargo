@@ -1,0 +1,32 @@
+# Offline checks for the Unix build-space experiment
+
+Run from this fork's root with the [Rust-Runtime 1.101.0 export](https://github.com/automationjp/Rust-Runtime/blob/main/docs/official-toolchain.md)
+ahead of other toolchains on PATH. Use a clean Linux environment without
+compiler or Cargo config overrides. Work paths must be fresh and absolute.
+
+```sh
+# The Cargo binary disables its unit harness. Test the actual module directly.
+sh tools/build-space/check.sh /scratch/cargo-module
+
+# Inventory only. Each input is a flat directory of original .crate archives.
+python3 tools/build-space/offline.py /runtime/packs/registry/crates.io /other/cache >missing.sha256
+
+# In a complete checkout with all inputs, also build the fork and test the CLI.
+sh tools/build-space/check.sh /scratch/cargo-cli /runtime/packs/registry/crates.io /other/cache
+```
+
+The inventory uses Python 3.12+ standard libraries. For every crates.io
+identity across all targets in Cargo.lock it checks the first supplied archive
+of that name against the exact SHA-256. Missing items are emitted in
+sha256sum format (exit 1). Invalid inputs abort the run (exit 2); discard
+partial output. No version substitutions, dependency downloads, or writes to
+existing stores. The inventory does not validate the local workspace members.
+
+In full mode, check.sh also runs staging tests with an independent offline
+Rust fixture. If all archives are present it constructs a Cargo directory
+source with per-file checksums, running both the release build and the exact
+CLI test with --locked --offline. Use trusted, idle inputs, an exclusive
+workspace, installed native build prerequisites and network isolation.
+Cargo offline mode does not sandbox package build scripts. The work directory
+retains missing.sha256, compiled artifacts and any CLI log for inspection.
+A successful module or staging check alone does not verify the Cargo binary.
