@@ -21,8 +21,10 @@ done
 
 rustc --edition=2024 --test -O -Dwarnings tools/build-space/unit.rs -o "$work/unit"
 "$work/unit"
+rustc --edition=2024 -O -Dwarnings tools/build-space/unit.rs -o "$work/probe"
+python3 -B tools/build-space/paths.py cargo --probe "$work/probe"
 if [ "$#" -eq 0 ]; then
-    echo 'module only; skipped directory source and Cargo CLI' >&2
+    echo 'module and metadata only; skipped directory source and Cargo CLI' >&2
     exit 0
 fi
 
@@ -33,6 +35,7 @@ local_cargo() {
     cargo --config 'source.crates-io.replace-with="archives"' --config "$config" "$@"
 }
 local_cargo build --locked --offline --release -p cargo --bin cargo
+python3 -B tools/build-space/paths.py "$CARGO_TARGET_DIR/release/cargo"
 local_cargo test --locked --offline --release -p cargo --test testsuite -- \
     --exact cargo_report::build_space::report_without_building >"$work/cli.log"
 cat "$work/cli.log"

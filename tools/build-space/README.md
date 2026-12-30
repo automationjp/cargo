@@ -15,7 +15,13 @@ python3 tools/build-space/offline.py /runtime/packs/registry/crates.io /other/ca
 sh tools/build-space/check.sh /scratch/cargo-cli /runtime/packs/registry/crates.io /other/cache
 ```
 
-The inventory uses Python 3.12+ standard libraries. For every crates.io
+The checks use Python 3.12+ standard libraries. The module run also obtains
+paths from the installed Cargo metadata command and compares the actual
+accounting module with file sizes and block counts for four directory layouts
+and three budgets. The full run repeats the same expectations with the
+newly built report subcommand instead of the direct module probe.
+
+For every crates.io
 identity across all targets in Cargo.lock it checks the first supplied archive
 of that name against the exact SHA-256. Missing items are emitted in
 sha256sum format (exit 1). Invalid inputs abort the run (exit 2); discard
