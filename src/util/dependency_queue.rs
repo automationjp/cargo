@@ -9,6 +9,7 @@
 //! some nodes may only require one of the outputs and can start before the
 //! whole node is finished.
 
+use std::collections::BTreeMap;
 use std::hash::Hash;
 
 use cargo_util::collections::{HashMap, HashSet};
@@ -32,8 +33,11 @@ pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
     /// easily indexable with just an `N`
     reverse_dep_map: HashMap<N, HashMap<E, HashSet<N>>>,
 
-    /// The relative priority of this package. Higher values should be scheduled sooner.
-    priority: HashMap<N, usize>,
+    /// Scheduling keys for nodes still waiting for their final dependency.
+    waiting: HashMap<N, (usize, usize)>,
+
+    /// Ready nodes ordered by priority and then by their position in `dep_map`.
+    ready: BTreeMap<(usize, usize), N>,
 
     /// An expected cost for building this package. Used to determine priority.
     cost: HashMap<N, usize>,
@@ -51,7 +55,8 @@ impl<N: Hash + Eq, E: Hash + Eq, V> DependencyQueue<N, E, V> {
         DependencyQueue {
             dep_map: HashMap::default(),
             reverse_dep_map: HashMap::default(),
-            priority: HashMap::default(),
+            waiting: HashMap::default(),
+            ready: BTreeMap::new(),
             cost: HashMap::default(),
         }
     }
@@ -103,14 +108,20 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
         for key in self.dep_map.keys() {
             depth(key, &self.reverse_dep_map, &mut out);
         }
-        self.priority = out
-            .into_iter()
-            .map(|(n, set)| {
-                let total_cost =
-                    self.cost[&n] + set.iter().map(|key| self.cost[key]).sum::<usize>();
-                (n, total_cost)
-            })
-            .collect();
+        self.ready.clear();
+        self.waiting.clear();
+        // Capture the tie-breaker once, before any nodes are removed. The
+        // previous max_by_key scan chose the last equally ranked node.
+        for (position, (node, (deps, _))) in self.dep_map.iter().enumerate() {
+            let (key, set) = out.remove_entry(node).unwrap();
+            let priority = self.cost[node] + set.iter().map(|dep| self.cost[dep]).sum::<usize>();
+            let rank = (priority, position);
+            if deps.is_empty() {
+                self.ready.insert(rank, key);
+            } else {
+                self.waiting.insert(key, rank);
+            }
+        }
 
         /// Creates a flattened reverse dependency list. For a given key, finds the
         /// set of nodes which depend on it, including transitively. This is different
@@ -151,12 +162,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
     /// A package is ready to be built when it has 0 un-built dependencies. If
     /// `None` is returned then no packages are ready to be built.
     pub fn dequeue(&mut self) -> Option<(N, V, usize)> {
-        let (key, priority) = self
-            .dep_map
-            .iter()
-            .filter(|(_, (deps, _))| deps.is_empty())
-            .map(|(key, _)| (key.clone(), self.priority[key]))
-            .max_by_key(|(_, priority)| *priority)?;
+        let ((priority, _), key) = self.ready.pop_last()?;
         let (_, data) = self.dep_map.remove(&key).unwrap();
         Some((key, data, priority))
     }
@@ -191,6 +197,11 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
             let edges = &mut self.dep_map.get_mut(dep).unwrap().0;
             assert!(edges.remove(&key));
             if edges.is_empty() {
+                // Before queue_finished there is no rank yet. That pass will
+                // enqueue all nodes that are already ready.
+                if let Some((key, rank)) = self.waiting.remove_entry(dep) {
+                    self.ready.insert(rank, key);
+                }
                 result.push(dep);
             }
         }
@@ -226,6 +237,44 @@ mod test {
         assert_eq!(q.dequeue(), None);
         q.finish(&4, &());
         assert_eq!(q.dequeue(), Some((5, (), 2)));
+    }
+
+    #[test]
+    fn a_second_artifact_unblocks_a_higher_priority_job() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, "lib", [], 20);
+        q.queue(1, "check", [(0, "metadata")], 2);
+        q.queue(2, "link", [(0, "metadata"), (0, "objects")], 4);
+        q.queue(3, "other", [], 1);
+        q.queue_finished();
+
+        assert_eq!(q.dequeue(), Some((0, "lib", 46)));
+        assert_eq!(q.finish(&0, &"metadata"), [&1]);
+        assert_eq!(q.dequeue(), Some((1, "check", 4)));
+        assert_eq!(q.finish(&0, &"objects"), [&2]);
+        assert_eq!(q.dequeue(), Some((2, "link", 8)));
+        assert_eq!(q.dequeue(), Some((3, "other", 2)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn tied_priorities_keep_the_last_candidate_in_map_order() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 1);
+        for node in 1..=32 {
+            let dep = (node % 2 == 0).then_some((0, ()));
+            q.queue(node, (), dep, 0);
+        }
+        // The old max_by_key scan picked the last equal candidate, regardless
+        // of when each node became ready.
+        let expected: Vec<_> = q.dep_map.keys().copied().filter(|&key| key != 0).collect();
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((0, (), 2)));
+        assert_eq!(q.finish(&0, &()).len(), 16);
+        for key in expected.into_iter().rev() {
+            assert_eq!(q.dequeue(), Some((key, (), 0)));
+        }
+        assert_eq!(q.dequeue(), None);
     }
 
     #[test]
