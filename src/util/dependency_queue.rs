@@ -14,24 +14,21 @@ use std::hash::Hash;
 
 use cargo_util::collections::{HashMap, HashSet};
 
+/// Each output is completed once, even if several nodes wait for it.
+#[derive(Debug)]
+struct Dependents<N> {
+    nodes: HashSet<N>,
+    finished: bool,
+}
+
 #[derive(Debug)]
 pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
-    /// A list of all known keys to build.
-    ///
-    /// The value of the hash map is list of dependencies which still need to be
-    /// built before the package can be built. Note that the set is dynamically
-    /// updated as more dependencies are built.
-    dep_map: HashMap<N, (HashSet<(N, E)>, V)>,
+    /// Number of outstanding outputs and the value for each queued node.
+    dep_map: HashMap<N, (usize, V)>,
 
-    /// A reverse mapping of a package to all packages that depend on that
-    /// package.
-    ///
-    /// This map is statically known and does not get updated throughout the
-    /// lifecycle of the `DependencyQueue`.
-    ///
-    /// This is sort of like a `HashMap<(N, E), HashSet<N>>` map, but more
-    /// easily indexable with just an `N`
-    reverse_dep_map: HashMap<N, HashMap<E, HashSet<N>>>,
+    /// The reverse map already tracks each distinct (producer, output, consumer)
+    /// relationship, so consumers only need a count of outstanding outputs.
+    reverse_dep_map: HashMap<N, HashMap<E, Dependents<N>>>,
 
     /// Scheduling keys for nodes still waiting for their final dependency.
     waiting: HashMap<N, (usize, usize)>,
@@ -62,7 +59,7 @@ impl<N: Hash + Eq, E: Hash + Eq, V> DependencyQueue<N, E, V> {
     }
 }
 
-impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
+impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
     /// Adds a new node and its dependencies to this queue.
     ///
     /// The `key` specified is a new node in the dependency graph, and the node
@@ -87,17 +84,22 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
     ) {
         assert!(!self.dep_map.contains_key(&key));
 
-        let mut my_dependencies = HashSet::default();
+        let mut remaining = 0;
         for (dep, edge) in dependencies {
-            my_dependencies.insert((dep.clone(), edge.clone()));
-            self.reverse_dep_map
+            let dependents = self
+                .reverse_dep_map
                 .entry(dep)
-                .or_insert_with(HashMap::default)
+                .or_default()
                 .entry(edge)
-                .or_insert_with(HashSet::default)
-                .insert(key.clone());
+                .or_insert_with(|| Dependents {
+                    nodes: HashSet::default(),
+                    finished: false,
+                });
+            if dependents.nodes.insert(key.clone()) {
+                remaining += 1;
+            }
         }
-        self.dep_map.insert(key.clone(), (my_dependencies, value));
+        self.dep_map.insert(key.clone(), (remaining, value));
         self.cost.insert(key, cost);
     }
 
@@ -121,9 +123,12 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
         }
         for (key, edges) in &self.reverse_dep_map {
             if let Some(&index) = indices.get(key) {
-                nodes[index]
-                    .dependents
-                    .extend(edges.values().flatten().map(|dep| indices[dep]));
+                nodes[index].dependents.extend(
+                    edges
+                        .values()
+                        .flat_map(|deps| &deps.nodes)
+                        .map(|dep| indices[dep]),
+                );
             }
         }
         let mut visited = vec![usize::MAX; nodes.len()];
@@ -132,7 +137,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
         self.waiting.clear();
         // Capture the tie-breaker once, before any nodes are removed. The
         // previous max_by_key scan chose the last equally ranked node.
-        for (position, (node, (deps, _))) in self.dep_map.iter().enumerate() {
+        for (position, (node, (remaining, _))) in self.dep_map.iter().enumerate() {
             // Preserve the root's extra weight. Count every dependent once
             // even if several paths or artifact types lead to it.
             let root = indices[node];
@@ -151,7 +156,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
             }
             let key = node.clone();
             let rank = (priority, position);
-            if deps.is_empty() {
+            if *remaining == 0 {
                 self.ready.insert(rank, key);
             } else {
                 self.waiting.insert(key, rank);
@@ -188,17 +193,21 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
     /// Returns the nodes that are now allowed to be dequeued as a result of
     /// finishing this node.
     pub fn finish(&mut self, node: &N, edge: &E) -> Vec<&N> {
-        // hashset<Node>
-        let reverse_deps = self.reverse_dep_map.get(node).and_then(|map| map.get(edge));
-        let Some(reverse_deps) = reverse_deps else {
+        let Some(dependents) = self
+            .reverse_dep_map
+            .get_mut(node)
+            .and_then(|map| map.get_mut(edge))
+        else {
             return Vec::new();
         };
-        let key = (node.clone(), edge.clone());
+        // A repeated notification must not consume another output's count.
+        assert!(!dependents.finished, "dependency output finished twice");
+        dependents.finished = true;
         let mut result = Vec::new();
-        for dep in reverse_deps.iter() {
-            let edges = &mut self.dep_map.get_mut(dep).unwrap().0;
-            assert!(edges.remove(&key));
-            if edges.is_empty() {
+        for dep in &dependents.nodes {
+            let remaining = &mut self.dep_map.get_mut(dep).unwrap().0;
+            *remaining -= 1;
+            if *remaining == 0 {
                 // Before queue_finished there is no rank yet. That pass will
                 // enqueue all nodes that are already ready.
                 if let Some((key, rank)) = self.waiting.remove_entry(dep) {
@@ -300,6 +309,37 @@ mod test {
         q.queue(0, (), [(1, ())], 1);
         q.queue(1, (), [(0, ())], 1);
         q.queue_finished();
+    }
+
+    #[test]
+    fn repeated_edges_count_once_per_output_and_consumer() {
+        #[derive(Hash, PartialEq, Eq)]
+        struct Output(u8);
+
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 1);
+        q.queue(1, (), [(0, Output(0)), (0, Output(0)), (0, Output(1))], 1);
+        q.queue(2, (), [(0, Output(0)), (0, Output(0))], 1);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((0, (), 4)));
+        assert!(q.finish(&0, &Output(2)).is_empty());
+        assert_eq!(q.finish(&0, &Output(0)), [&2]);
+        assert_eq!(q.dequeue(), Some((2, (), 2)));
+        assert_eq!(q.dequeue(), None);
+        assert_eq!(q.finish(&0, &Output(1)), [&1]);
+        assert_eq!(q.dequeue(), Some((1, (), 2)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "dependency output finished twice")]
+    fn repeated_completion_cannot_unblock_a_different_output() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 1);
+        q.queue(1, (), [(0, "metadata"), (0, "objects")], 1);
+        q.queue_finished();
+        assert!(q.finish(&0, &"metadata").is_empty());
+        q.finish(&0, &"metadata");
     }
 
     #[test]
