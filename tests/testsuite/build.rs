@@ -7016,6 +7016,22 @@ fn should_not_include_direct_deps_paths_in_rustc_args() {
 
 "#]].unordered())
         .run();
+
+    // When the same unit is both direct and indirect, it still needs one -L path.
+    let manifest = p.read_file("Cargo.toml");
+    p.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\n[dependencies.my-indirect-dep]\npath = 'my-indirect-dep'\n"),
+    );
+    p.change_file(
+        "src/main.rs",
+        "fn main() { my_direct_dep::value_from_direct(); my_indirect_dep::value_from_indirect(); }",
+    );
+    p.cargo("-v build")
+        .with_stderr_contains(
+            "[RUNNING] `rustc --crate-name foo [..] --out-dir [ROOT]/foo/target/debug/build/foo/[HASH]/out -L dependency=[ROOT]/foo/target/debug/build/my-indirect-dep/[HASH]/out --extern [..]`",
+        )
+        .run();
 }
 
 /// Regression test of <https://github.com/rust-lang/cargo/issues/17579>.
