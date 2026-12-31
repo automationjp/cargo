@@ -104,56 +104,58 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
     /// All nodes have been added, calculate some internal metadata and prepare
     /// for `dequeue`.
     pub fn queue_finished(&mut self) {
-        let mut out = HashMap::default();
-        for key in self.dep_map.keys() {
-            depth(key, &self.reverse_dep_map, &mut out);
+        // Use dense indices to share one traversal stack and one visit marker
+        // per node instead of retaining the transitive closure of every node.
+        struct Node {
+            cost: usize,
+            dependents: Vec<usize>,
         }
+        let mut indices = HashMap::default();
+        let mut nodes = Vec::with_capacity(self.cost.len());
+        for (key, &cost) in &self.cost {
+            indices.insert(key, nodes.len());
+            nodes.push(Node {
+                cost,
+                dependents: Vec::new(),
+            });
+        }
+        for (key, edges) in &self.reverse_dep_map {
+            if let Some(&index) = indices.get(key) {
+                nodes[index]
+                    .dependents
+                    .extend(edges.values().flatten().map(|dep| indices[dep]));
+            }
+        }
+        let mut visited = vec![usize::MAX; nodes.len()];
+        let mut stack = Vec::new();
         self.ready.clear();
         self.waiting.clear();
         // Capture the tie-breaker once, before any nodes are removed. The
         // previous max_by_key scan chose the last equally ranked node.
         for (position, (node, (deps, _))) in self.dep_map.iter().enumerate() {
-            let (key, set) = out.remove_entry(node).unwrap();
-            let priority = self.cost[node] + set.iter().map(|dep| self.cost[dep]).sum::<usize>();
+            // Preserve the root's extra weight. Count every dependent once
+            // even if several paths or artifact types lead to it.
+            let root = indices[node];
+            let mut priority = nodes[root].cost;
+            visited[root] = root;
+            stack.push(root);
+            while let Some(index) = stack.pop() {
+                priority += nodes[index].cost;
+                for &next in &nodes[index].dependents {
+                    assert!(next != root, "cycle in DependencyQueue");
+                    if visited[next] != root {
+                        visited[next] = root;
+                        stack.push(next);
+                    }
+                }
+            }
+            let key = node.clone();
             let rank = (priority, position);
             if deps.is_empty() {
                 self.ready.insert(rank, key);
             } else {
                 self.waiting.insert(key, rank);
             }
-        }
-
-        /// Creates a flattened reverse dependency list. For a given key, finds the
-        /// set of nodes which depend on it, including transitively. This is different
-        /// from `self.reverse_dep_map` because `self.reverse_dep_map` only maps one level
-        /// of reverse dependencies.
-        fn depth<'a, N: Hash + Eq + Clone, E: Hash + Eq + Clone>(
-            key: &N,
-            map: &HashMap<N, HashMap<E, HashSet<N>>>,
-            results: &'a mut HashMap<N, HashSet<N>>,
-        ) -> &'a HashSet<N> {
-            if results.contains_key(key) {
-                let depth = &results[key];
-                assert!(!depth.is_empty(), "cycle in DependencyQueue");
-                return depth;
-            }
-            results.insert(key.clone(), HashSet::default());
-
-            let mut set = HashSet::default();
-            set.insert(key.clone());
-
-            for dep in map
-                .get(key)
-                .into_iter()
-                .flat_map(|it| it.values())
-                .flatten()
-            {
-                set.extend(depth(dep, map, results).iter().cloned())
-            }
-
-            let slot = results.get_mut(key).unwrap();
-            *slot = set;
-            &*slot
         }
     }
 
@@ -275,6 +277,29 @@ mod test {
             assert_eq!(q.dequeue(), Some((key, (), 0)));
         }
         assert_eq!(q.dequeue(), None);
+    }
+
+    #[test]
+    fn shared_descendants_are_counted_once_per_root() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 1);
+        q.queue(1, (), [(0, ())], 2);
+        q.queue(2, (), [(0, ())], 4);
+        q.queue(3, (), [(1, ()), (2, ())], 8);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((0, (), 16)));
+        q.finish(&0, &());
+        assert_eq!(q.dequeue(), Some((2, (), 16)));
+        assert_eq!(q.dequeue(), Some((1, (), 12)));
+    }
+
+    #[test]
+    #[should_panic(expected = "cycle in DependencyQueue")]
+    fn rejects_cycles() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [(1, ())], 1);
+        q.queue(1, (), [(0, ())], 1);
+        q.queue_finished();
     }
 
     #[test]
