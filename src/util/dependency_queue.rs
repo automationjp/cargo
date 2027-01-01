@@ -331,6 +331,15 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
     /// Returns the nodes that are now allowed to be dequeued as a result of
     /// finishing this node.
     pub fn finish(&mut self, node: &N, edge: &E) -> Vec<&N> {
+        self.finish_inner(node, edge, true)
+    }
+
+    /// Release jobs without collecting a list for the timings report.
+    pub(crate) fn finish_untracked(&mut self, node: &N, edge: &E) {
+        self.finish_inner(node, edge, false);
+    }
+
+    fn finish_inner(&mut self, node: &N, edge: &E, collect_unblocked: bool) -> Vec<&N> {
         let Some(dependents) = self
             .reverse_dep_map
             .get_mut(node)
@@ -358,7 +367,9 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
                         node: dep.clone(),
                     });
                 }
-                result.push(dep);
+                if collect_unblocked {
+                    result.push(dep);
+                }
             }
         }
         result
@@ -647,6 +658,24 @@ mod test {
         }
         assert_eq!(q.dequeue(), Some((129, (), 80)));
         assert_eq!(q.dequeue(), Some((128, (), 60)));
+    }
+
+    #[test]
+    fn untracked_completion_only_releases_jobs_with_all_outputs() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 3);
+        q.queue(1, (), [(0, "metadata")], 1);
+        q.queue(2, (), [(0, "metadata"), (0, "objects")], 4);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((0, (), 11)));
+
+        q.finish_untracked(&0, &"unknown");
+        q.finish_untracked(&0, &"metadata");
+        assert_eq!(q.dequeue(), Some((1, (), 2)));
+        assert_eq!(q.dequeue(), None);
+        assert_eq!(q.finish(&0, &"objects"), [&2]);
+        assert_eq!(q.dequeue(), Some((2, (), 8)));
+        assert!(q.is_empty());
     }
 
     #[test]

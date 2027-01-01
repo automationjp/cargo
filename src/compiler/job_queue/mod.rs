@@ -752,7 +752,7 @@ impl<'gctx> DrainState<'gctx> {
                             .lock()
                             .unwrap()
                             .insert(build_runner.files().metadata(&unit).unit_id());
-                        self.queue.finish(&unit, &artifact);
+                        self.queue.finish_untracked(&unit, &artifact);
                     }
                     Err(error) => {
                         let show_warnings = true;
@@ -1253,6 +1253,10 @@ impl<'gctx> DrainState<'gctx> {
                 build_runner,
                 unit.show_warnings(build_runner.bcx.gctx),
             )?;
+        }
+        if build_runner.bcx.logger.is_none() {
+            self.queue.finish_untracked(unit, &artifact);
+            return Ok(());
         }
         let unblocked = self.queue.finish(unit, &artifact);
         match artifact {
