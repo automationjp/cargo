@@ -416,7 +416,7 @@ impl<'gctx> JobQueue<'gctx> {
         job: Job,
     ) -> CargoResult<()> {
         let dependencies = build_runner.unit_deps(unit);
-        let mut queue_deps = dependencies
+        let queue_deps = dependencies
             .iter()
             .filter(|dep| {
                 // Binaries aren't actually needed to *compile* tests, just to run
@@ -437,8 +437,13 @@ impl<'gctx> JobQueue<'gctx> {
                     Artifact::All
                 };
                 (dep.unit.clone(), artifact)
-            })
-            .collect::<HashMap<_, _>>();
+            });
+
+        // For now we use a fixed placeholder value for the cost of each unit, but
+        // in the future this could be used to allow users to provide hints about
+        // relative expected costs of units, or this could be automatically set in
+        // a smarter way using timing data from a previous compilation.
+        let cost = 100;
 
         // This is somewhat tricky, but we may need to synthesize some
         // dependencies for this target if it requires full upstream
@@ -462,9 +467,11 @@ impl<'gctx> JobQueue<'gctx> {
         // `Metadata` propagate upwards `All` dependencies to anything that
         // transitively contains the `Metadata` edge.
         if unit.requires_upstream_objects() {
+            let mut queue_deps = queue_deps.collect::<HashMap<_, _>>();
             for dep in dependencies {
                 depend_on_deps_of_deps(build_runner, &mut queue_deps, dep.unit.clone());
             }
+            self.queue.queue(unit.clone(), job, queue_deps, cost);
 
             fn depend_on_deps_of_deps(
                 build_runner: &BuildRunner<'_, '_>,
@@ -477,13 +484,12 @@ impl<'gctx> JobQueue<'gctx> {
                     }
                 }
             }
+        } else {
+            // The artifact depends only on the two units. Repeated direct
+            // edges are identical and DependencyQueue deduplicates them.
+            self.queue.queue(unit.clone(), job, queue_deps, cost);
         }
 
-        // For now we use a fixed placeholder value for the cost of each unit, but
-        // in the future this could be used to allow users to provide hints about
-        // relative expected costs of units, or this could be automatically set in
-        // a smarter way using timing data from a previous compilation.
-        self.queue.queue(unit.clone(), job, queue_deps, 100);
         *self.counts.entry(unit.pkg.package_id()).or_insert(0) += 1;
         Ok(())
     }

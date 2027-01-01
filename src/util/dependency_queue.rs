@@ -128,7 +128,11 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
                     nodes: HashSet::default(),
                     finished: false,
                 });
-            if dependents.nodes.insert(key.clone()) {
+            // A duplicate insert into a full set can resize it and change
+            // the order reported to the timings collector. Skip duplicates
+            // before cloning the unit or growing the set.
+            if !dependents.nodes.contains(&key) {
+                dependents.nodes.insert(key.clone());
                 remaining += 1;
             }
         }
@@ -433,6 +437,20 @@ mod test {
         assert_eq!(q.dequeue(), Some((Key(3), (), 4)));
         assert_eq!(q.dequeue(), Some((Key(2), (), 2)));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn repeated_direct_edges_preserve_completion_order() {
+        fn unblocked(repeat: bool) -> Vec<usize> {
+            let mut q = DependencyQueue::new();
+            for i in 1..=7 {
+                let extra = (repeat && i == 7).then_some((0, ()));
+                q.queue(i, (), [(0, ())].into_iter().chain(extra), 1);
+            }
+            q.queue_finished();
+            q.finish(&0, &()).into_iter().copied().collect()
+        }
+        assert_eq!(unblocked(true), unblocked(false));
     }
 
     #[test]

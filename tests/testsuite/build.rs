@@ -5796,6 +5796,40 @@ fn pipelining_works() {
 }
 
 #[cargo_test]
+fn pipelining_with_overlapping_direct_dependencies_and_a_build_script() {
+    let foo = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                bar = { path = "bar" }
+
+                [target.'cfg(all())'.dependencies]
+                bar = { path = "bar" }
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo:rustc-env=FOO_MARKER=ready"); }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> u8 { let _ = env!("FOO_MARKER"); bar::value() }"#,
+        )
+        .file("src/main.rs", "fn main() { assert_eq!(foo::value(), 42); }")
+        .file("bar/Cargo.toml", &basic_lib_manifest("bar"))
+        .file("bar/src/lib.rs", "pub fn value() -> u8 { 42 }")
+        .build();
+
+    foo.cargo("build").run();
+}
+
+#[cargo_test]
 fn pipelining_big_graph() {
     // Create a crate graph of the form {a,b}{0..29}, where {a,b}(n) depend on {a,b}(n+1)
     // Then have `foo`, a binary crate, depend on the whole thing.
