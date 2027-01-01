@@ -10,7 +10,6 @@ use itertools::Itertools as _;
 use super::CompilationSection;
 use super::UnitData;
 use crate::CargoResult;
-use crate::compiler::UnitIndex;
 use crate::util::HumanBytes;
 
 /// Name of an individual compilation section.
@@ -389,48 +388,38 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
         .map(|(slot, unit)| (unit.i, slot))
         .collect();
 
-    enum UnblockedBy {
-        Rmeta(UnitIndex),
-        Full(UnitIndex),
-    }
-
-    // unit_id -> unit that unblocks it.
-    let mut unblocked_by: HashMap<_, _> = HashMap::default();
+    // A producer can unblock many units at the same instant. Resolve its
+    // timestamps once, including the fallback when metadata was not timed.
+    let count = unit_data
+        .iter()
+        .map(|u| u.unblocked_rmeta_units.len() + u.unblocked_units.len())
+        .sum();
+    let mut ready_times = HashMap::with_capacity_and_hasher(count, Default::default());
     for unit in unit_data {
-        for id in unit.unblocked_rmeta_units.iter() {
-            assert!(
-                unblocked_by
-                    .insert(*id, UnblockedBy::Rmeta(unit.i))
-                    .is_none()
-            );
+        if unit.unblocked_rmeta_units.is_empty() && unit.unblocked_units.is_empty() {
+            continue;
         }
 
-        for id in unit.unblocked_units.iter() {
-            assert!(
-                unblocked_by
-                    .insert(*id, UnblockedBy::Full(unit.i))
-                    .is_none()
-            );
-        }
-    }
-
-    let ready_time = |unit: &UnitData| -> Option<f64> {
-        let dep = unblocked_by.get(&unit.i)?;
-        match dep {
-            UnblockedBy::Rmeta(id) => {
-                let dep = &unit_data[*unit_by_index.get(id)?];
-                let duration = dep.sections.iter().flatten().find_map(|(name, section)| {
+        // Use the same canonical producer as the state tracker for repeated IDs.
+        let producer = &unit_data[unit_by_index[&unit.i]];
+        if !unit.unblocked_rmeta_units.is_empty() {
+            let frontend = producer
+                .sections
+                .iter()
+                .flatten()
+                .find_map(|(name, section)| {
                     matches!(name, SectionName::Frontend).then_some(section.end)
                 });
-
-                Some(dep.start + duration.unwrap_or(dep.duration))
-            }
-            UnblockedBy::Full(id) => {
-                let dep = &unit_data[*unit_by_index.get(id)?];
-                Some(dep.start + dep.duration)
+            let ready = producer.start + frontend.unwrap_or(producer.duration);
+            for &id in &unit.unblocked_rmeta_units {
+                assert!(ready_times.insert(id, ready).is_none());
             }
         }
-    };
+        let end = producer.start + producer.duration;
+        for &id in &unit.unblocked_units {
+            assert!(ready_times.insert(id, end).is_none());
+        }
+    }
 
     #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
     enum State {
@@ -439,22 +428,21 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
         End,
     }
 
-    let mut events: Vec<_> = unit_data
-        .iter()
-        .flat_map(|unit| {
-            // Adding rounded numbers may cause ready > start,
-            // so cap with unit.start here to be defensive.
-            let ready = ready_time(unit).unwrap_or(unit.start).min(unit.start);
+    // Only the last state at each timestamp is reported. When a unit
+    // starts as soon as it is ready, Start supersedes Ready at that time.
+    let mut events =
+        Vec::with_capacity(2 * unit_data.len() + ready_times.len().min(unit_data.len()));
+    for unit in unit_data {
+        if let Some(&ready) = ready_times.get(&unit.i)
+            && ready < unit.start
+        {
+            events.push((ready, State::Ready, unit.i));
+        }
+        events.push((unit.start, State::Start, unit.i));
+        events.push((unit.start + unit.duration, State::End, unit.i));
+    }
 
-            [
-                (ready, State::Ready, unit.i),
-                (unit.start, State::Start, unit.i),
-                (unit.start + unit.duration, State::End, unit.i),
-            ]
-        })
-        .collect();
-
-    drop(unblocked_by);
+    drop(ready_times);
     events.sort_by(|a, b| {
         a.0.partial_cmp(&b.0)
             .unwrap()
@@ -831,6 +819,7 @@ static HTML_CANVAS: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::UnitIndex;
 
     fn unit(id: u64, start: f64, duration: f64) -> UnitData {
         UnitData {
@@ -895,6 +884,32 @@ mod tests {
                 (3.0, 2, 1, 0),
                 (4.0, 1, 1, 0),
                 (5.0, 0, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn metadata_fanout_uses_the_end_when_no_frontend_was_timed() {
+        let mut producer = unit(41, 1.0, 3.0);
+        producer.unblocked_rmeta_units = vec![UnitIndex(1), UnitIndex(8)];
+        producer.unblocked_units = vec![UnitIndex(9)];
+        let samples: Vec<_> = compute_concurrency(&[
+            producer,
+            unit(1, 5.0, 2.0),
+            unit(8, 6.0, 1.0),
+            unit(9, 4.0, 1.0),
+        ])
+        .into_iter()
+        .map(|c| (c.t, c.active, c.waiting, c.inactive))
+        .collect();
+        assert_eq!(
+            samples,
+            [
+                (1.0, 1, 0, 3),
+                (4.0, 1, 2, 0),
+                (5.0, 1, 1, 0),
+                (6.0, 2, 0, 0),
+                (7.0, 0, 0, 0),
             ]
         );
     }
