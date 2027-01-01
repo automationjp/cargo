@@ -336,6 +336,11 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
         self.dep_map.is_empty()
     }
 
+    /// Number of jobs that can be dequeued without another completion.
+    pub(crate) fn ready_len(&self) -> usize {
+        self.ready.len()
+    }
+
     /// Returns the number of remaining packages to be built.
     pub fn len(&self) -> usize {
         self.dep_map.len()
@@ -718,6 +723,28 @@ mod test {
         assert_eq!(q.dequeue(), None);
         assert_eq!(q.finish(&producer, &()), [&16]);
         assert_eq!(q.dequeue(), Some((16, (), 14)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn ready_count_tracks_only_immediately_available_jobs() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 1);
+        q.queue(1, (), [(0, "metadata")], 1);
+        q.queue(2, (), [(0, "metadata"), (0, "objects")], 1);
+        assert_eq!(q.ready_len(), 0);
+        q.queue_finished();
+        assert_eq!(q.ready_len(), 1);
+        q.dequeue().unwrap();
+        assert_eq!(q.ready_len(), 0);
+        q.finish_untracked(&0, &"metadata");
+        assert_eq!(q.ready_len(), 1);
+        assert_eq!(q.finish(&0, &"objects"), [&2]);
+        assert_eq!(q.ready_len(), 2);
+        q.dequeue().unwrap();
+        assert_eq!(q.ready_len(), 1);
+        q.dequeue().unwrap();
+        assert_eq!(q.ready_len(), 0);
         assert!(q.is_empty());
     }
 

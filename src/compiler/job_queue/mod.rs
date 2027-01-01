@@ -598,6 +598,10 @@ impl<'gctx> DrainState<'gctx> {
         // start requesting job tokens. Each job after the first needs to
         // request a token.
         let was_empty = self.pending_queue.is_empty();
+        if was_empty {
+            // The entire first batch is pending before any job can run.
+            self.pending_queue.reserve(self.queue.ready_len());
+        }
         while let Some((unit, job, priority)) = self.queue.dequeue() {
             let pending = &mut self.pending_queue;
             if was_empty || pending.last().is_some_and(|&(_, _, p)| p <= priority) {
