@@ -436,7 +436,7 @@ impl<'gctx> JobQueue<'gctx> {
                 } else {
                     Artifact::All
                 };
-                (dep.unit.clone(), artifact)
+                (&dep.unit, artifact)
             });
 
         // For now we use a fixed placeholder value for the cost of each unit, but
@@ -444,6 +444,10 @@ impl<'gctx> JobQueue<'gctx> {
         // relative expected costs of units, or this could be automatically set in
         // a smarter way using timing data from a previous compilation.
         let cost = 100;
+
+        // Keep references while expanding the graph. Only the final queue
+        // needs to own a clone of each dependency.
+        let owned = |(unit, artifact): (&Unit, Artifact)| (unit.clone(), artifact);
 
         // This is somewhat tricky, but we may need to synthesize some
         // dependencies for this target if it requires full upstream
@@ -469,25 +473,27 @@ impl<'gctx> JobQueue<'gctx> {
         if unit.requires_upstream_objects() {
             let mut queue_deps = queue_deps.collect::<HashMap<_, _>>();
             for dep in dependencies {
-                depend_on_deps_of_deps(build_runner, &mut queue_deps, dep.unit.clone());
+                depend_on_deps_of_deps(build_runner, &mut queue_deps, &dep.unit);
             }
-            self.queue.queue(unit.clone(), job, queue_deps, cost);
+            self.queue
+                .queue(unit.clone(), job, queue_deps.into_iter().map(owned), cost);
 
-            fn depend_on_deps_of_deps(
-                build_runner: &BuildRunner<'_, '_>,
-                deps: &mut HashMap<Unit, Artifact>,
-                unit: Unit,
+            fn depend_on_deps_of_deps<'a>(
+                build_runner: &'a BuildRunner<'_, '_>,
+                deps: &mut HashMap<&'a Unit, Artifact>,
+                unit: &Unit,
             ) {
-                for dep in build_runner.unit_deps(&unit) {
-                    if deps.insert(dep.unit.clone(), Artifact::All).is_none() {
-                        depend_on_deps_of_deps(build_runner, deps, dep.unit.clone());
+                for dep in build_runner.unit_deps(unit) {
+                    if deps.insert(&dep.unit, Artifact::All).is_none() {
+                        depend_on_deps_of_deps(build_runner, deps, &dep.unit);
                     }
                 }
             }
         } else {
             // The artifact depends only on the two units. Repeated direct
             // edges are identical and DependencyQueue deduplicates them.
-            self.queue.queue(unit.clone(), job, queue_deps, cost);
+            self.queue
+                .queue(unit.clone(), job, queue_deps.map(owned), cost);
         }
 
         *self.counts.entry(unit.pkg.package_id()).or_insert(0) += 1;

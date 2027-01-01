@@ -5830,6 +5830,46 @@ fn pipelining_with_overlapping_direct_dependencies_and_a_build_script() {
 }
 
 #[cargo_test]
+fn pipelining_links_shared_and_direct_upstream_objects() {
+    let foo = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                bar = { path = "bar" }
+                shared = { path = "shared" }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "fn main() { assert_eq!(bar::value(), shared::value()); }",
+        )
+        .file(
+            "bar/Cargo.toml",
+            r#"
+                [package]
+                name = "bar"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                shared = { path = "../shared" }
+            "#,
+        )
+        .file("bar/src/lib.rs", "pub fn value() -> u8 { shared::value() }")
+        .file("shared/Cargo.toml", &basic_lib_manifest("shared"))
+        .file("shared/src/lib.rs", "pub fn value() -> u8 { 42 }")
+        .build();
+
+    foo.cargo("build").run();
+}
+
+#[cargo_test]
 fn pipelining_big_graph() {
     // Create a crate graph of the form {a,b}{0..29}, where {a,b}(n) depend on {a,b}(n+1)
     // Then have `foo`, a binary crate, depend on the whole thing.
