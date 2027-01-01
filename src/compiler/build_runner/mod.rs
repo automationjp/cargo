@@ -531,36 +531,34 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     ///
     /// If the package does not have a build script, this returns None.
     pub fn find_build_script_units(&self, unit: &Unit) -> Option<Vec<Unit>> {
-        if unit.mode.is_run_custom_build() {
-            return Some(vec![unit.clone()]);
-        }
-
-        let build_script_units: Vec<Unit> = self.bcx.unit_graph[unit]
-            .iter()
-            .filter(|unit_dep| {
-                unit_dep.unit.mode.is_run_custom_build()
-                    && unit_dep.unit.pkg.package_id() == unit.pkg.package_id()
-            })
-            .map(|unit_dep| unit_dep.unit.clone())
-            .collect();
-        if build_script_units.is_empty() {
-            None
-        } else {
-            Some(build_script_units)
-        }
+        self.collect_build_scripts(unit, Unit::clone)
     }
 
-    /// Returns the metadata hash for the `RunCustomBuild` Unit associated with
-    /// the given unit.
-    ///
-    /// If the package does not have a build script, this returns None.
+    /// Returns the metadata hashes of the associated build scripts, in graph order.
     pub fn find_build_script_metadatas(&self, unit: &Unit) -> Option<Vec<UnitHash>> {
-        self.find_build_script_units(unit).map(|units| {
-            units
-                .iter()
-                .map(|u| self.get_run_build_script_metadata(u))
-                .collect()
-        })
+        self.collect_build_scripts(unit, |script| self.get_run_build_script_metadata(script))
+    }
+
+    // Project directly from the graph so metadata queries need no temporary Vec<Unit>.
+    fn collect_build_scripts<T>(
+        &self,
+        unit: &Unit,
+        project: impl Fn(&Unit) -> T,
+    ) -> Option<Vec<T>> {
+        if unit.mode.is_run_custom_build() {
+            return Some(vec![project(unit)]);
+        }
+        let scripts: Vec<_> = self
+            .unit_deps(unit)
+            .iter()
+            .map(|dep| &dep.unit)
+            .filter(|script| {
+                script.mode.is_run_custom_build()
+                    && script.pkg.package_id() == unit.pkg.package_id()
+            })
+            .map(project)
+            .collect();
+        (!scripts.is_empty()).then_some(scripts)
     }
 
     /// Returns the metadata hash for a `RunCustomBuild` unit.
