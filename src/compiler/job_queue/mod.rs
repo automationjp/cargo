@@ -577,6 +577,19 @@ impl<'gctx> JobQueue<'gctx> {
     }
 }
 
+/// A fresh batch comes out of DependencyQueue in descending priority.
+/// Reverse the order of the priority groups in place, preserving dequeue
+/// order within ties, without repeatedly moving the whole pending queue.
+fn order_pending_batch<U, J>(batch: &mut [(U, J, usize)]) {
+    if batch.first().map(|job| job.2) == batch.last().map(|job| job.2) {
+        return;
+    }
+    batch.reverse();
+    for group in batch.chunk_by_mut(|a, b| a.2 == b.2) {
+        group.reverse();
+    }
+}
+
 impl<'gctx> DrainState<'gctx> {
     fn spawn_work_if_possible<'s>(
         &mut self,
@@ -588,19 +601,23 @@ impl<'gctx> DrainState<'gctx> {
         // possible that can run. Note that this is also the point where we
         // start requesting job tokens. Each job after the first needs to
         // request a token.
+        let was_empty = self.pending_queue.is_empty();
         while let Some((unit, job, priority)) = self.queue.dequeue() {
-            // We want to keep the pieces of work in the `pending_queue` sorted
-            // by their priorities, and insert the current job at its correctly
-            // sorted position: following the lower priority jobs, and the ones
-            // with the same priority (since they were dequeued before the
-            // current one, we also keep that relation).
-            let idx = self
-                .pending_queue
-                .partition_point(|&(_, _, p)| p <= priority);
-            self.pending_queue.insert(idx, (unit, job, priority));
+            let pending = &mut self.pending_queue;
+            if was_empty || pending.last().is_some_and(|&(_, _, p)| p <= priority) {
+                pending.push((unit, job, priority));
+            } else {
+                // Insert after earlier jobs at the same priority.
+                let idx = pending.partition_point(|&(_, _, p)| p <= priority);
+                pending.insert(idx, (unit, job, priority));
+            }
             if self.active.len() + self.pending_queue.len() > 1 {
                 jobserver_helper.request_token();
             }
+        }
+
+        if was_empty {
+            order_pending_batch(&mut self.pending_queue);
         }
 
         // Now that we've learned of all possible work that we can execute
@@ -1356,6 +1373,32 @@ impl ErrorsDuringDrain {
             0 => None,
             1 => Some(format_err!("1 job failed")),
             n => Some(format_err!("{} jobs failed", n)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_pending_batch;
+
+    #[test]
+    fn fresh_batches_preserve_dequeue_order_within_priorities() {
+        for priorities in [
+            &[][..],
+            &[0],
+            &[3, 3, 3],
+            &[9, 7, 6, 3, 0],
+            &[usize::MAX, usize::MAX, 7, 2, 2, 2, 1, 0, 0],
+        ] {
+            let mut batch: Vec<_> = priorities
+                .iter()
+                .enumerate()
+                .map(|(id, &priority)| (id, (), priority))
+                .collect();
+            let mut expected = batch.clone();
+            expected.sort_by_key(|job| job.2);
+            order_pending_batch(&mut batch);
+            assert_eq!(batch, expected);
         }
     }
 }
