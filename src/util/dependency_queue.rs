@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
+use std::num::NonZeroUsize;
 
 use cargo_util::collections::{HashMap, HashSet};
 
@@ -103,11 +104,15 @@ impl<N, E: Eq + Hash> Outputs<N, E> {
     }
 }
 
+/// A one-based position lets `Option<Rank>` represent an absent waiting
+/// job without storing a separate discriminant per graph node.
+type Rank = (usize, NonZeroUsize);
+
 /// The position in the original map makes every rank unique, so even a tie
 /// on priority never needs to compare the nodes themselves.
 #[derive(Debug)]
 struct Ready<N> {
-    rank: (usize, usize),
+    rank: Rank,
     node: N,
 }
 
@@ -145,7 +150,7 @@ pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
 
     /// Scheduling keys for nodes still waiting for their final dependency,
     /// addressed by the same stable indices as `costs`.
-    waiting: Vec<Option<(usize, usize)>>,
+    waiting: Vec<Option<Rank>>,
 
     /// Ready nodes ordered by priority and then by their position in `dep_map`.
     ready: BinaryHeap<Ready<N>>,
@@ -276,7 +281,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
                     }
                 }
             }
-            let rank = (priority, position);
+            let rank = (priority, NonZeroUsize::new(position + 1).unwrap());
             if *remaining == 0 {
                 ready.push(Ready {
                     rank,
