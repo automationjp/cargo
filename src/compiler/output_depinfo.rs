@@ -43,13 +43,15 @@ fn render_filename<P: AsRef<Path>>(path: P, basedir: Option<&str>) -> CargoResul
 /// * ...and traverse transitive dependencies recursively
 ///
 /// [fingerprint dep-info]: super::fingerprint#fingerprint-dep-info-files
-fn add_deps_for_unit(
+fn add_deps_for_unit<'unit, 'graph: 'unit>(
     deps: &mut BTreeSet<PathBuf>,
-    build_runner: &mut BuildRunner<'_, '_>,
-    unit: &Unit,
-    visited: &mut HashSet<Unit>,
+    build_runner: &mut BuildRunner<'graph, '_>,
+    unit: &'unit Unit,
+    visited: &mut HashSet<&'unit Unit>,
 ) -> CargoResult<()> {
-    if !visited.insert(unit.clone()) {
+    // The graph outlives this traversal. Hash the interned units by reference
+    // so shared dependencies do not need another handle on each incoming edge.
+    if !visited.insert(unit) {
         return Ok(());
     }
 
