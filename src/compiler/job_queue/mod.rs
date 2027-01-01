@@ -586,6 +586,33 @@ fn order_pending_batch<U, J>(batch: &mut [(U, J, usize)]) {
     }
 }
 
+/// Merge a newly dequeued batch into an ascending queue. Move a whole
+/// run into its gap at once, keeping old jobs before new jobs on ties.
+fn merge_pending_batch<U, J>(pending: &mut [(U, J, usize)], mut batch: usize) {
+    order_pending_batch(&mut pending[batch..]);
+    let mut start = 0;
+    while start < batch && batch < pending.len() {
+        let next = pending[batch].2;
+        if pending[batch - 1].2 <= next {
+            break;
+        }
+        while pending[start].2 <= next {
+            start += 1;
+        }
+
+        // Everything strictly below the first displaced priority belongs
+        // here. The next iteration only has to look at the remaining suffix.
+        let limit = pending[start].2;
+        let mut end = batch + 1;
+        while end < pending.len() && pending[end].2 < limit {
+            end += 1;
+        }
+        pending[start..end].rotate_right(end - batch);
+        start += end - batch;
+        batch = end;
+    }
+}
+
 impl<'gctx> DrainState<'gctx> {
     fn spawn_work_if_possible<'s>(
         &mut self,
@@ -597,14 +624,17 @@ impl<'gctx> DrainState<'gctx> {
         // possible that can run. Note that this is also the point where we
         // start requesting job tokens. Each job after the first needs to
         // request a token.
-        let was_empty = self.pending_queue.is_empty();
-        if was_empty {
-            // The entire first batch is pending before any job can run.
-            self.pending_queue.reserve(self.queue.ready_len());
+        let batch = self.pending_queue.len();
+        let ready = self.queue.ready_len();
+        // For small additions to a busy queue, inserting a few jobs
+        // directly costs less than ordering and merging two runs.
+        let bulk = batch == 0 || ready >= 32;
+        if bulk {
+            self.pending_queue.reserve(ready);
         }
         while let Some((unit, job, priority)) = self.queue.dequeue() {
             let pending = &mut self.pending_queue;
-            if was_empty || pending.last().is_some_and(|&(_, _, p)| p <= priority) {
+            if bulk || pending.last().is_some_and(|&(_, _, p)| p <= priority) {
                 pending.push((unit, job, priority));
             } else {
                 // Insert after earlier jobs at the same priority.
@@ -615,9 +645,8 @@ impl<'gctx> DrainState<'gctx> {
                 jobserver_helper.request_token();
             }
         }
-
-        if was_empty {
-            order_pending_batch(&mut self.pending_queue);
+        if bulk {
+            merge_pending_batch(&mut self.pending_queue, batch);
         }
 
         // Now that we've learned of all possible work that we can execute
@@ -1386,7 +1415,25 @@ impl ErrorsDuringDrain {
 
 #[cfg(test)]
 mod tests {
-    use super::order_pending_batch;
+    use super::{merge_pending_batch, order_pending_batch};
+
+    #[test]
+    fn pending_batches_preserve_old_and_new_ties() {
+        for old in [&[][..], &[0], &[2, 2], &[0, 2, 2, 4, usize::MAX]] {
+            for new in [&[][..], &[1], &[2, 2], &[usize::MAX, 4, 4, 3, 2, 2, 1, 0]] {
+                let mut pending: Vec<_> = old
+                    .iter()
+                    .chain(new)
+                    .enumerate()
+                    .map(|(id, &priority)| (id, (), priority))
+                    .collect();
+                let mut expected = pending.clone();
+                expected.sort_by_key(|job| job.2);
+                merge_pending_batch(&mut pending, old.len());
+                assert_eq!(pending, expected);
+            }
+        }
+    }
 
     #[test]
     fn fresh_batches_preserve_dequeue_order_within_priorities() {
