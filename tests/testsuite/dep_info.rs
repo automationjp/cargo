@@ -807,3 +807,23 @@ fn shared_transitive_source_appears_once() {
     let updated = p.read_file(&dep_info);
     assert_eq!(updated.matches("extra.rs").count(), 1, "{updated}");
 }
+
+#[cargo_test]
+fn normalized_dep_info_base_with_spaces() {
+    let p = project()
+        .file(
+            "src/main.rs",
+            r#"fn main() { let _ = include_str!("with space.txt"); }"#,
+        )
+        .file("src/with space.txt", "value")
+        .file(
+            ".cargo/config.toml",
+            "[build]\ndep-info-basedir = 'src/./unused/..'\n",
+        )
+        .build();
+
+    p.cargo("build").run();
+    let deps = p.read_file(p.bin("foo").with_extension("d"));
+    let target = p.bin("foo").display().to_string().replace(' ', "\\ ");
+    assert_eq!(deps, format!("{target}: main.rs with\\ space.txt\n"));
+}

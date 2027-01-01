@@ -14,7 +14,7 @@ use super::{BuildRunner, FileFlavor, Unit, fingerprint};
 use crate::util::{CargoResult, internal};
 
 /// Basically just normalizes a given path and converts it to a string.
-fn render_filename<P: AsRef<Path>>(path: P, basedir: Option<&str>) -> CargoResult<String> {
+fn render_filename<P: AsRef<Path>>(path: P, basedir: Option<&Path>) -> CargoResult<String> {
     fn wrap_path(path: &Path) -> CargoResult<String> {
         path.to_str()
             .ok_or_else(|| internal(format!("path `{:?}` not utf-8", path)))
@@ -24,8 +24,7 @@ fn render_filename<P: AsRef<Path>>(path: P, basedir: Option<&str>) -> CargoResul
     let path = path.as_ref();
     if let Some(basedir) = basedir {
         let norm_path = normalize_path(path);
-        let norm_basedir = normalize_path(basedir.as_ref());
-        match norm_path.strip_prefix(norm_basedir) {
+        match norm_path.strip_prefix(basedir) {
             Ok(relpath) => wrap_path(relpath),
             _ => wrap_path(path),
         }
@@ -138,19 +137,18 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
     let mut deps = BTreeSet::new();
     let mut visited = HashSet::default();
     let success = add_deps_for_unit(&mut deps, build_runner, unit, &mut visited).is_ok();
-    let basedir_string;
-    let basedir = match bcx.gctx.build_config()?.dep_info_basedir.clone() {
+    // Every dependency and output uses the same base. Check the original
+    // path before normalization, including any components removed by `..`.
+    let basedir = match &bcx.gctx.build_config()?.dep_info_basedir {
         Some(value) => {
-            basedir_string = value
-                .resolve(bcx.gctx.cwd())
-                .as_os_str()
-                .to_str()
-                .ok_or_else(|| anyhow::format_err!("build.dep-info-basedir path not utf-8"))?
-                .to_string();
-            Some(basedir_string.as_str())
+            let path = value.resolve(bcx.gctx.cwd());
+            path.to_str()
+                .ok_or_else(|| anyhow::format_err!("build.dep-info-basedir path not utf-8"))?;
+            Some(normalize_path(&path))
         }
         None => None,
     };
+    let basedir = basedir.as_deref();
     let deps = deps
         .iter()
         .map(|f| render_filename(f, basedir))
