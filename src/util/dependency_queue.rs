@@ -36,8 +36,11 @@ pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
     /// Ready nodes ordered by priority and then by their position in `dep_map`.
     ready: BTreeMap<(usize, usize), N>,
 
-    /// An expected cost for building this package. Used to determine priority.
-    cost: HashMap<N, usize>,
+    /// Stable indices for the priority graph, including nodes already dequeued.
+    indices: HashMap<N, usize>,
+
+    /// Expected cost of each node, in index order.
+    costs: Vec<usize>,
 }
 
 impl<N: Hash + Eq, E: Hash + Eq, V> Default for DependencyQueue<N, E, V> {
@@ -54,7 +57,8 @@ impl<N: Hash + Eq, E: Hash + Eq, V> DependencyQueue<N, E, V> {
             reverse_dep_map: HashMap::default(),
             waiting: HashMap::default(),
             ready: BTreeMap::new(),
-            cost: HashMap::default(),
+            indices: HashMap::default(),
+            costs: Vec::new(),
         }
     }
 }
@@ -100,7 +104,12 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
             }
         }
         self.dep_map.insert(key.clone(), (remaining, value));
-        self.cost.insert(key, cost);
+        let index = *self.indices.entry(key).or_insert(self.costs.len());
+        if index == self.costs.len() {
+            self.costs.push(cost);
+        } else {
+            self.costs[index] = cost;
+        }
     }
 
     /// All nodes have been added, calculate some internal metadata and prepare
@@ -108,30 +117,18 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
     pub fn queue_finished(&mut self) {
         // Use dense indices to share one traversal stack and one visit marker
         // per node instead of retaining the transitive closure of every node.
-        struct Node {
-            cost: usize,
-            dependents: Vec<usize>,
-        }
-        let mut indices = HashMap::default();
-        let mut nodes = Vec::with_capacity(self.cost.len());
-        for (key, &cost) in &self.cost {
-            indices.insert(key, nodes.len());
-            nodes.push(Node {
-                cost,
-                dependents: Vec::new(),
-            });
-        }
+        let mut dependents = vec![Vec::new(); self.costs.len()];
         for (key, edges) in &self.reverse_dep_map {
-            if let Some(&index) = indices.get(key) {
-                nodes[index].dependents.extend(
+            if let Some(&index) = self.indices.get(key) {
+                dependents[index].extend(
                     edges
                         .values()
                         .flat_map(|deps| &deps.nodes)
-                        .map(|dep| indices[dep]),
+                        .map(|dep| self.indices[dep]),
                 );
             }
         }
-        let mut visited = vec![usize::MAX; nodes.len()];
+        let mut visited = vec![usize::MAX; self.costs.len()];
         let mut stack = Vec::new();
         self.ready.clear();
         self.waiting.clear();
@@ -140,13 +137,13 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
         for (position, (node, (remaining, _))) in self.dep_map.iter().enumerate() {
             // Preserve the root's extra weight. Count every dependent once
             // even if several paths or artifact types lead to it.
-            let root = indices[node];
-            let mut priority = nodes[root].cost;
+            let root = self.indices[node];
+            let mut priority = self.costs[root];
             visited[root] = root;
             stack.push(root);
             while let Some(index) = stack.pop() {
-                priority += nodes[index].cost;
-                for &next in &nodes[index].dependents {
+                priority += self.costs[index];
+                for &next in &dependents[index] {
                     assert!(next != root, "cycle in DependencyQueue");
                     if visited[next] != root {
                         visited[next] = root;
@@ -340,6 +337,22 @@ mod test {
         q.queue_finished();
         assert!(q.finish(&0, &"metadata").is_empty());
         q.finish(&0, &"metadata");
+    }
+
+    #[test]
+    fn requeued_node_uses_the_updated_cost() {
+        let mut q = DependencyQueue::new();
+        q.queue(1, "first", [], 1);
+        q.queue(2, "consumer", [(1, ())], 4);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((1, "first", 6)));
+
+        q.queue(1, "retry", [], 5);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((1, "retry", 14)));
+        assert_eq!(q.finish(&1, &()), [&2]);
+        assert_eq!(q.dequeue(), Some((2, "consumer", 8)));
+        assert!(q.is_empty());
     }
 
     #[test]
