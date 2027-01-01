@@ -176,3 +176,79 @@ fn peak_memory_reported_on_failure() {
     assert!(!html.contains(r#""peak_memory": null"#));
     assert!(html.contains(r#"<th title="Peak memory (RSS)">Memory</th>"#));
 }
+
+#[cargo_test]
+fn metadata_and_link_consumers_are_reported_separately() {
+    // Both jobs depend only on shared. The library can start with its
+    // metadata, whereas the executable must wait for the object code.
+    let consumer = |name: &str| {
+        format!(
+            r#"
+            [package]
+            name = "{name}"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            shared = {{ path = "../shared" }}
+            "#
+        )
+    };
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            resolver = "2"
+            members = ["shared", "reader", "app"]
+            "#,
+        )
+        .file("shared/Cargo.toml", &basic_manifest("shared", "0.1.0"))
+        .file("shared/src/lib.rs", "pub fn value() -> u8 { 42 }")
+        .file("reader/Cargo.toml", &consumer("reader"))
+        .file(
+            "reader/src/lib.rs",
+            "pub fn read() -> u8 { shared::value() }",
+        )
+        .file("app/Cargo.toml", &consumer("app"))
+        .file(
+            "app/src/main.rs",
+            "fn main() { assert_eq!(shared::value(), 42); }",
+        )
+        .build();
+
+    fn units(html: &str) -> Vec<serde_json::Value> {
+        let (_, data) = html.split_once("const UNIT_DATA = ").unwrap();
+        serde_json::Deserializer::from_str(data)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap()
+    }
+
+    let command = "build -p reader -p app --timings -j 1";
+    let report = "target/cargo-timings/cargo-timing.html";
+    p.cargo(command).run();
+    let rows = units(&p.read_file(report));
+    assert_eq!(rows.len(), 3);
+    let row = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap();
+    let shared = row("shared");
+    let reader = row("reader")["i"].as_u64().unwrap();
+    let app = row("app")["i"].as_u64().unwrap();
+    assert_ne!(reader, app);
+    assert_eq!(shared["unblocked_rmeta_units"], serde_json::json!([reader]));
+    assert_eq!(shared["unblocked_units"], serde_json::json!([app]));
+
+    // A fresh producer still releases the changed job. Its old edges and
+    // the unchanged executable must not appear in the new report.
+    p.change_file(
+        "reader/src/lib.rs",
+        "pub fn read() -> u8 { shared::value() + 1 }",
+    );
+    p.cargo(command).run();
+    let rows = units(&p.read_file(report));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "reader");
+    assert_eq!(rows[0]["unblocked_rmeta_units"], serde_json::json!([]));
+    assert_eq!(rows[0]["unblocked_units"], serde_json::json!([]));
+}
