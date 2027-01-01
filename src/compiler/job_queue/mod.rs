@@ -116,7 +116,7 @@ mod job_state;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, Scope};
 use std::time::Duration;
@@ -192,8 +192,9 @@ struct DrainState<'gctx> {
     next_id: u32,
     timings: Timings<'gctx>,
 
-    /// Map from unit index to unit, for looking up dependency information.
-    index_to_unit: HashMap<UnitIndex, Unit>,
+    /// Reverse lookup for verbose explanations of dirty dependencies.
+    /// Most builds do not need to construct this map.
+    index_to_unit: Option<HashMap<UnitIndex, Unit>>,
 
     /// Tokens that are currently owned by this Cargo, and may be "associated"
     /// with a rustc process. They may also be unused, though if so will be
@@ -529,12 +530,7 @@ impl<'gctx> JobQueue<'gctx> {
             progress,
             next_id: 0,
             timings: self.timings,
-            index_to_unit: build_runner
-                .bcx
-                .unit_to_index
-                .iter()
-                .map(|(unit, &index)| (index, unit.clone()))
-                .collect(),
+            index_to_unit: None,
             tokens: Vec::new(),
             pending_queue: Vec::new(),
             print: DiagnosticPrinter::new(
@@ -633,12 +629,7 @@ impl<'gctx> DrainState<'gctx> {
             // NOTE: An error here will drop the job without starting it.
             // That should be OK, since we want to exit as soon as
             // possible during an error.
-            self.note_working_on(
-                build_runner.bcx.gctx,
-                build_runner.bcx.ws.root(),
-                &unit,
-                job.freshness(),
-            )?;
+            self.note_working_on(build_runner.bcx, &unit, job.freshness())?;
             self.run(&unit, job, build_runner, scope);
         }
 
@@ -1282,11 +1273,11 @@ impl<'gctx> DrainState<'gctx> {
     // out any more information for a package after we've printed it once.
     fn note_working_on(
         &mut self,
-        gctx: &GlobalContext,
-        ws_root: &Path,
+        bcx: &BuildContext<'_, '_>,
         unit: &Unit,
         fresh: &Freshness,
     ) -> CargoResult<()> {
+        let gctx = bcx.gctx;
         if (self.compiled.contains(&unit.pkg.package_id())
             && !unit.mode.is_doc()
             && !unit.mode.is_doc_scrape())
@@ -1302,7 +1293,13 @@ impl<'gctx> DrainState<'gctx> {
             Dirty(dirty_reason) => {
                 if !dirty_reason.is_fresh_build() {
                     gctx.shell().verbose(|shell| {
-                        dirty_reason.present_to(shell, unit, ws_root, &self.index_to_unit)
+                        let index_to_unit = self.index_to_unit.get_or_insert_with(|| {
+                            bcx.unit_to_index
+                                .iter()
+                                .map(|(unit, &index)| (index, unit.clone()))
+                                .collect()
+                        });
+                        dirty_reason.present_to(shell, unit, bcx.ws.root(), index_to_unit)
                     })?;
                 }
 
