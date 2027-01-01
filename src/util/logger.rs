@@ -1,6 +1,6 @@
 //! Build analysis logging infrastructure.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::hash::Hash;
 use std::io::{BufWriter, Write};
 use std::mem::ManuallyDrop;
@@ -138,6 +138,11 @@ impl BuildLogger {
             let mut borrowed = logger.logs.try_borrow_mut().expect(
                 "Unable to get a mutable reference to in-memory logger; please file a bug report",
             );
+            // Only two destinations need two copies of the payload.
+            if self.file_logger.is_none() {
+                borrowed.push(msg);
+                return;
+            }
             borrowed.push(msg.clone());
         };
 
@@ -147,12 +152,18 @@ impl BuildLogger {
     }
 
     pub fn get_logs(&self) -> Option<Vec<LogMessage>> {
-        self.in_memory_logger.as_ref().map(|l| {
-            l.logs
-                .try_borrow()
-                .expect("Unable to get a reference to in-memory logger; please file a bug report")
-                .clone()
-        })
+        self.borrow_logs().map(|logs| logs.to_vec())
+    }
+
+    /// Read the in-memory log without taking a second full snapshot.
+    /// Release the borrow before logging another message.
+    pub(crate) fn borrow_logs(&self) -> Option<Ref<'_, [LogMessage]>> {
+        let logger = self.in_memory_logger.as_ref()?;
+        let logs = logger
+            .logs
+            .try_borrow()
+            .expect("Unable to get a reference to in-memory logger; please file a bug report");
+        Some(Ref::map(logs, Vec::as_slice))
     }
 }
 
@@ -219,6 +230,49 @@ impl std::str::FromStr for RunId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_messages_reach_each_enabled_destination_in_order() {
+        for (memory, file) in [(true, false), (false, true), (true, true)] {
+            let (tx, rx) = mpsc::channel();
+            let logger = BuildLogger {
+                run_id: "20060724T012128000Z-b0fd440798ab3cfb".parse().unwrap(),
+                in_memory_logger: memory.then(|| InMemoryLogger {
+                    logs: RefCell::new(Vec::new()),
+                }),
+                file_logger: file.then(|| FileLogger {
+                    tx: ManuallyDrop::new(tx),
+                    handle: None,
+                }),
+            };
+            for section in ["frontend", "link"] {
+                logger.log(LogMessage::UnitSectionStarted {
+                    index: crate::compiler::UnitIndex(1),
+                    elapsed: 1.0,
+                    section: section.to_owned(),
+                });
+            }
+            let sections = |messages: Vec<LogMessage>| {
+                messages
+                    .into_iter()
+                    .map(|msg| match msg {
+                        LogMessage::UnitSectionStarted { section, .. } => section,
+                        _ => panic!("unexpected message"),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let expected = ["frontend", "link"];
+            let logs = logger.get_logs();
+            assert_eq!(logs.is_some(), memory);
+            assert_eq!(logger.borrow_logs().is_some(), memory);
+            if let Some(logs) = logs {
+                assert_eq!(sections(logs), expected);
+                assert_eq!(sections(logger.borrow_logs().unwrap().to_vec()), expected);
+            }
+            let sent = sections(rx.try_iter().collect());
+            assert_eq!(sent, if file { &expected[..] } else { &[] });
+        }
+    }
 
     #[test]
     fn run_id_round_trip() {

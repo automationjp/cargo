@@ -258,7 +258,7 @@ impl<'gctx> Timings<'gctx> {
         error: &Option<anyhow::Error>,
     ) -> CargoResult<()> {
         if let Some(logger) = build_runner.bcx.logger
-            && let Some(logs) = logger.get_logs()
+            && let Some(logs) = logger.borrow_logs()
         {
             let timings_path = build_runner
                 .files()
@@ -269,7 +269,9 @@ impl<'gctx> Timings<'gctx> {
             let filename = timings_path.join(format!("cargo-timing-{run_id}.html"));
             let mut f = BufWriter::new(paths::create(&filename)?);
 
-            let mut ctx = prepare_context(logs.into_iter(), run_id, false)?;
+            // Clone one message at a time as the report consumes it.
+            let mut ctx = prepare_context(logs.iter().cloned(), run_id, false)?;
+            drop(logs);
             ctx.error = error;
             ctx.cpu_usage = &self.cpu_usage;
             report::write_html(ctx, &mut f)?;
