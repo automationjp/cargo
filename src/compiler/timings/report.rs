@@ -518,57 +518,45 @@ pub fn aggregate_sections(
     end: f64,
     rmeta_time: Option<f64>,
 ) -> Option<Vec<(SectionName, SectionData)>> {
-    if !sections.is_empty() {
-        // We have some detailed compilation section timings, so we postprocess them
-        // Since it is possible that we do not have an end timestamp for a given compilation
-        // section, we need to iterate them and if an end is missing, we assign the end of
-        // the section to the start of the following section.
-        let mut sections = sections.into_iter().fold(
-            // The frontend section is currently implicit in rustc.
-            // It is assumed to start at compilation start and end when codegen starts,
-            // So we hard-code it here.
-            vec![(
-                SectionName::Frontend,
+    if let Some((_, last)) = sections.last() {
+        // Only the final named section keeps its recorded end. A gap
+        // after it is drawn as a separate "Other" section.
+        let last_end = round_to_centisecond(last.end.unwrap_or(end));
+        let has_tail = last_end < end;
+        let mut result = Vec::with_capacity(1 + sections.len() + usize::from(has_tail));
+
+        // The implicit frontend and every intermediate section end at
+        // the next start. Keep this boundary unrounded as in the report.
+        let mut current = SectionName::Frontend;
+        let mut start = 0.0;
+        for (name, section) in sections {
+            result.push((
+                current,
                 SectionData {
-                    start: 0.0,
-                    end: round_to_centisecond(end),
+                    start,
+                    end: section.start,
                 },
-            )],
-            |mut sections, (name, section)| {
-                let previous = sections.last_mut().unwrap();
-                // Setting the end of previous to the start of the current.
-                previous.1.end = section.start;
-
-                sections.push((
-                    SectionName::Named(name),
-                    SectionData {
-                        start: round_to_centisecond(section.start),
-                        end: round_to_centisecond(section.end.unwrap_or(end)),
-                    },
-                ));
-
-                sections
+            ));
+            current = SectionName::Named(name);
+            start = round_to_centisecond(section.start);
+        }
+        result.push((
+            current,
+            SectionData {
+                start,
+                end: last_end,
             },
-        );
-
-        // We draw the sections in the pipeline graph in a way where the frontend
-        // section has the "default" build color, and then additional sections
-        // (codegen, link) are overlaid on top with a different color.
-        // However, there might be some time after the final (usually link) section,
-        // which definitely shouldn't be classified as "Frontend". We thus try to
-        // detect this situation and add a final "Other" section.
-        if let Some((_, section)) = sections.last()
-            && section.end < end
-        {
-            sections.push((
+        ));
+        if has_tail {
+            result.push((
                 SectionName::Other,
                 SectionData {
-                    start: round_to_centisecond(section.end),
+                    start: round_to_centisecond(last_end),
                     end: round_to_centisecond(end),
                 },
             ));
         }
-        Some(sections)
+        Some(result)
     } else if let Some(rmeta) = rmeta_time {
         // We only know when the rmeta time was generated
         Some(vec![
@@ -859,6 +847,25 @@ mod tests {
             unblocked_rmeta_units: Vec::new(),
             sections: None,
         }
+    }
+
+    #[test]
+    fn section_boundaries_keep_the_next_start_and_the_rounded_tail() {
+        let sections = [("codegen", 0.123, Some(0.6)), ("link", 0.789, Some(1.234))]
+            .into_iter()
+            .map(|(name, start, end)| (name.to_owned(), CompilationSection { start, end }))
+            .collect();
+        let result = aggregate_sections(sections, 1.5, None).unwrap();
+        assert_eq!(result.len(), 4);
+        assert!(matches!(result[0].0, SectionName::Frontend));
+        assert!(matches!(&result[1].0, SectionName::Named(s) if s == "codegen"));
+        assert!(matches!(&result[2].0, SectionName::Named(s) if s == "link"));
+        assert!(matches!(result[3].0, SectionName::Other));
+        let times: Vec<_> = result.iter().map(|(_, s)| (s.start, s.end)).collect();
+        assert_eq!(
+            times,
+            [(0.0, 0.123), (0.12, 0.789), (0.79, 1.23), (1.23, 1.5)]
+        );
     }
 
     #[test]
