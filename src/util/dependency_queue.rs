@@ -255,9 +255,20 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
             let mut priority = self.costs[root];
             visited[root] = root;
             stack.push(root);
+            let mut single_path = true;
             while let Some(index) = stack.pop() {
                 priority += self.costs[index];
-                for &next in &dependents[ranges[index].clone()] {
+                let children = &dependents[ranges[index].clone()];
+                // Until the first branch, all remaining work is reachable
+                // through one consumer. Reuse its rank if already computed,
+                // removing its extra root weight (even in wrapping builds).
+                // After a branch, reachable sets can overlap.
+                single_path &= children.len() == 1;
+                if single_path && let Some(&Some((rank, _))) = self.waiting.get(children[0]) {
+                    priority += rank.wrapping_sub(self.costs[children[0]]);
+                    break;
+                }
+                for &next in children {
                     assert!(next != root, "cycle in DependencyQueue");
                     if visited[next] != root {
                         visited[next] = root;
@@ -611,6 +622,26 @@ mod test {
         assert_eq!(q.edge_count, 3);
         assert_eq!(q.dequeue(), Some((0, (), 6)));
         assert_eq!(q.finish(&0, &1).len(), 2);
+    }
+
+    #[test]
+    fn single_consumer_chains_keep_their_own_cost_above_a_diamond() {
+        let mut q = DependencyQueue::new();
+        for i in 0..128 {
+            q.queue(i, (), (i > 0).then(|| (i - 1, ())), i);
+        }
+        q.queue(128, (), [(127, ())], 10);
+        q.queue(129, (), [(127, ())], 20);
+        q.queue(130, (), [(128, ()), (129, ())], 40);
+        q.queue_finished();
+
+        for i in 0..128 {
+            let priority = i + (i..128).sum::<usize>() + 70;
+            assert_eq!(q.dequeue(), Some((i, (), priority)));
+            q.finish(&i, &());
+        }
+        assert_eq!(q.dequeue(), Some((129, (), 80)));
+        assert_eq!(q.dequeue(), Some((128, (), 60)));
     }
 
     #[test]
