@@ -11,6 +11,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::collections::hash_map::Entry;
 use std::hash::Hash;
 
 use cargo_util::collections::{HashMap, HashSet};
@@ -20,6 +21,59 @@ use cargo_util::collections::{HashMap, HashSet};
 struct Dependents<N> {
     nodes: HashSet<N>,
     finished: bool,
+}
+
+impl<N> Dependents<N> {
+    fn new() -> Self {
+        Self {
+            nodes: HashSet::default(),
+            finished: false,
+        }
+    }
+}
+
+/// A producer may be awaited for just one artifact. Store that output
+/// inline and allocate a map only if another artifact is requested.
+#[derive(Debug)]
+struct Outputs<N, E> {
+    first: E,
+    dependents: Dependents<N>,
+    others: HashMap<E, Dependents<N>>,
+}
+
+impl<N, E: Eq + Hash> Outputs<N, E> {
+    fn entry(source: Entry<'_, N, Self>, edge: E) -> &mut Dependents<N> {
+        match source {
+            Entry::Vacant(slot) => {
+                let outputs = slot.insert(Self {
+                    first: edge,
+                    dependents: Dependents::new(),
+                    others: HashMap::default(),
+                });
+                &mut outputs.dependents
+            }
+            Entry::Occupied(slot) => {
+                let outputs = slot.into_mut();
+                if outputs.first == edge {
+                    &mut outputs.dependents
+                } else {
+                    outputs.others.entry(edge).or_insert_with(Dependents::new)
+                }
+            }
+        }
+    }
+
+    fn get_mut(&mut self, edge: &E) -> Option<&mut Dependents<N>> {
+        if &self.first == edge {
+            Some(&mut self.dependents)
+        } else {
+            self.others.get_mut(edge)
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Dependents<N>> {
+        std::iter::once(&self.dependents).chain(self.others.values())
+    }
 }
 
 /// The position in the original map makes every rank unique, so even a tie
@@ -57,7 +111,7 @@ pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
 
     /// The reverse map already tracks each distinct (producer, output, consumer)
     /// relationship, so consumers only need a count of outstanding outputs.
-    reverse_dep_map: HashMap<N, HashMap<E, Dependents<N>>>,
+    reverse_dep_map: HashMap<N, Outputs<N, E>>,
 
     /// Scheduling keys for nodes still waiting for their final dependency.
     waiting: HashMap<N, (usize, usize)>,
@@ -119,15 +173,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
 
         let mut remaining = 0;
         for (dep, edge) in dependencies {
-            let dependents = self
-                .reverse_dep_map
-                .entry(dep)
-                .or_default()
-                .entry(edge)
-                .or_insert_with(|| Dependents {
-                    nodes: HashSet::default(),
-                    finished: false,
-                });
+            let dependents = Outputs::entry(self.reverse_dep_map.entry(dep), edge);
             // A duplicate insert into a full set can resize it and change
             // the order reported to the timings collector. Skip duplicates
             // before cloning the unit or growing the set.
@@ -451,6 +497,24 @@ mod test {
             q.finish(&0, &()).into_iter().copied().collect()
         }
         assert_eq!(unblocked(true), unblocked(false));
+    }
+
+    #[test]
+    fn additional_outputs_after_early_completion_are_distinct() {
+        let mut q = DependencyQueue::new();
+        q.queue(1, "check", [(0, "metadata")], 1);
+        assert_eq!(q.finish(&0, &"metadata"), [&1]);
+        q.queue(2, "link", [(0, "objects"), (0, "symbols")], 3);
+        q.queue(3, "debug", [(0, "symbols")], 2);
+        q.queue_finished();
+
+        assert!(q.finish(&0, &"unknown").is_empty());
+        assert_eq!(q.finish(&0, &"symbols"), [&3]);
+        assert_eq!(q.dequeue(), Some((3, "debug", 4)));
+        assert_eq!(q.finish(&0, &"objects"), [&2]);
+        assert_eq!(q.dequeue(), Some((2, "link", 6)));
+        assert_eq!(q.dequeue(), Some((1, "check", 2)));
+        assert!(q.is_empty());
     }
 
     #[test]
