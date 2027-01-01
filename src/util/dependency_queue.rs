@@ -19,6 +19,8 @@ use cargo_util::collections::{HashMap, HashSet};
 /// Each output is completed once, even if several nodes wait for it.
 #[derive(Debug)]
 struct Dependents<N> {
+    /// Hold a lone consumer here until a distinct second one arrives.
+    single: Option<N>,
     nodes: HashSet<N>,
     finished: bool,
 }
@@ -26,9 +28,34 @@ struct Dependents<N> {
 impl<N> Dependents<N> {
     fn new() -> Self {
         Self {
+            single: None,
             nodes: HashSet::default(),
             finished: false,
         }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &N> {
+        self.single.iter().chain(&self.nodes)
+    }
+}
+
+impl<N: Hash + Eq + Clone> Dependents<N> {
+    fn insert(&mut self, node: &N) -> bool {
+        if self.nodes.is_empty() {
+            if self.single.as_ref() == Some(node) {
+                return false;
+            }
+            let Some(first) = self.single.take() else {
+                self.single = Some(node.clone());
+                return true;
+            };
+            self.nodes.insert(first);
+        } else if self.nodes.contains(node) {
+            // Inserting a duplicate can grow a full set and change the order
+            // of completion notifications passed to the timings collector.
+            return false;
+        }
+        self.nodes.insert(node.clone())
     }
 }
 
@@ -174,11 +201,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
         let mut remaining = 0;
         for (dep, edge) in dependencies {
             let dependents = Outputs::entry(self.reverse_dep_map.entry(dep), edge);
-            // A duplicate insert into a full set can resize it and change
-            // the order reported to the timings collector. Skip duplicates
-            // before cloning the unit or growing the set.
-            if !dependents.nodes.contains(&key) {
-                dependents.nodes.insert(key.clone());
+            if dependents.insert(&key) {
                 remaining += 1;
             }
         }
@@ -206,7 +229,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
                 dependents.extend(
                     edges
                         .values()
-                        .flat_map(|deps| &deps.nodes)
+                        .flat_map(Dependents::iter)
                         .map(|dep| self.indices[dep]),
                 );
                 ranges[index] = start..dependents.len();
@@ -291,7 +314,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
         assert!(!dependents.finished, "dependency output finished twice");
         dependents.finished = true;
         let mut result = Vec::new();
-        for dep in &dependents.nodes {
+        for dep in dependents.iter() {
             let remaining = &mut self.dep_map.get_mut(dep).unwrap().0;
             *remaining -= 1;
             if *remaining == 0 {
@@ -514,6 +537,22 @@ mod test {
         assert_eq!(q.finish(&0, &"objects"), [&2]);
         assert_eq!(q.dequeue(), Some((2, "link", 6)));
         assert_eq!(q.dequeue(), Some((1, "check", 2)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_second_consumer_promotes_the_first_without_duplicating_it() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 4);
+        q.queue(1, (), [(0, ()), (0, ())], 1);
+        q.queue(2, (), [(0, ()), (0, ())], 2);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((0, (), 11)));
+        let mut ready = q.finish(&0, &());
+        ready.sort_unstable();
+        assert_eq!(ready, [&1, &2]);
+        assert_eq!(q.dequeue(), Some((2, (), 4)));
+        assert_eq!(q.dequeue(), Some((1, (), 2)));
         assert!(q.is_empty());
     }
 
