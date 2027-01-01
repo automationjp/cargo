@@ -14,24 +14,27 @@ use super::build_runner::OutputFile;
 use super::{BuildRunner, FileFlavor, Unit, fingerprint};
 use crate::util::{CargoResult, internal};
 
-/// Basically just normalizes a given path and converts it to a string.
-fn render_filename<P: AsRef<Path>>(path: P, basedir: Option<&Path>) -> CargoResult<String> {
-    fn wrap_path(path: &Path) -> CargoResult<String> {
-        path.to_str()
-            .ok_or_else(|| internal(format!("path `{:?}` not utf-8", path)))
-            .map(|f| f.replace(" ", "\\ "))
+/// Append a make-escaped path without allocating a String for each prerequisite.
+fn append_filename(dst: &mut String, path: &Path, basedir: Option<&Path>) -> CargoResult<()> {
+    fn append_path(dst: &mut String, path: &Path) -> CargoResult<()> {
+        let mut text = path
+            .to_str()
+            .ok_or_else(|| internal(format!("path `{:?}` not utf-8", path)))?;
+        while let Some((part, rest)) = text.split_once(' ') {
+            dst.push_str(part);
+            dst.push_str("\\ ");
+            text = rest;
+        }
+        dst.push_str(text);
+        Ok(())
     }
 
-    let path = path.as_ref();
-    if let Some(basedir) = basedir {
-        let norm_path = normalize_path(path);
-        match norm_path.strip_prefix(basedir) {
-            Ok(relpath) => wrap_path(relpath),
-            _ => wrap_path(path),
-        }
-    } else {
-        wrap_path(path)
+    if let Some(basedir) = basedir
+        && let Ok(relative) = normalize_path(path).strip_prefix(basedir)
+    {
+        return append_path(dst, relative);
     }
+    append_path(dst, path)
 }
 
 /// Collects all dependencies of the `unit` for the output dep info file.
@@ -172,14 +175,16 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
     let mut prerequisites = String::from(":");
     for dep in deps {
         prerequisites.push(' ');
-        prerequisites.push_str(&render_filename(dep, basedir)?);
+        append_filename(&mut prerequisites, &dep, basedir)?;
     }
     prerequisites.push('\n');
 
+    let mut target_fn = String::new();
     for link_dst in targets {
         let output_path = link_dst.with_extension("d");
         if success {
-            let target_fn = render_filename(link_dst, basedir)?;
+            target_fn.clear();
+            append_filename(&mut target_fn, link_dst, basedir)?;
 
             // Compare exactly what Cargo writes. Parsing as rustc dep-info would
             // unescape spaces and discard the target on the left of the colon.
@@ -226,5 +231,17 @@ mod tests {
         outputs.push(file(FileFlavor::Linkable, Some("lib")));
         outputs.push(file(FileFlavor::Normal, Some("bin")));
         assert!(dep_info_targets(&outputs).eq([Path::new("lib"), Path::new("bin")]));
+    }
+
+    #[test]
+    fn append_make_paths() {
+        let base = Path::new("source");
+        let mut rule = String::from(": ");
+        append_filename(&mut rule, Path::new("source/dir/../a  b語 "), Some(base)).unwrap();
+        rule.push(' ');
+        append_filename(&mut rule, Path::new("other/../file x"), Some(base)).unwrap();
+        rule.push(' ');
+        append_filename(&mut rule, Path::new(" raw"), None).unwrap();
+        assert_eq!(rule, r": a\ \ b語\  other/../file\ x \ raw");
     }
 }
