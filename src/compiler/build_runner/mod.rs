@@ -792,26 +792,33 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// scraped from the current crate can be used when documenting the current crate.
     #[tracing::instrument(skip_all)]
     pub fn compute_metadata_for_doc_units(&mut self) {
-        for unit in self.bcx.unit_graph.keys() {
-            if !unit.mode.is_doc() && !unit.mode.is_doc_scrape() {
-                continue;
-            }
+        let mut docs = self
+            .bcx
+            .unit_graph
+            .keys()
+            .filter(|unit| unit.mode.is_doc() || unit.mode.is_doc_scrape())
+            .peekable();
+        if docs.peek().is_none() {
+            return;
+        }
 
-            let matching_units = self
-                .bcx
-                .unit_graph
-                .keys()
-                .filter(|other| {
-                    unit.pkg == other.pkg
-                        && unit.target == other.target
-                        && !other.mode.is_doc_scrape()
-                })
-                .collect::<Vec<_>>();
-            let metadata_unit = matching_units
-                .iter()
-                .find(|other| other.mode.is_check())
-                .or_else(|| matching_units.iter().find(|other| other.mode.is_doc()))
-                .unwrap_or(&unit);
+        // Index the graph once instead of scanning it for every doc unit.
+        // Preserve graph order within each mode: the first Check wins, or
+        // the first Doc when there is no matching Check.
+        let mut sources = HashMap::default();
+        for unit in self.bcx.unit_graph.keys() {
+            if unit.mode.is_check() || unit.mode.is_doc() {
+                let source = sources.entry((&unit.pkg, &unit.target)).or_insert(unit);
+                if unit.mode.is_check() && !source.mode.is_check() {
+                    *source = unit;
+                }
+            }
+        }
+        for unit in docs {
+            let metadata_unit = sources
+                .get(&(&unit.pkg, &unit.target))
+                .copied()
+                .unwrap_or(unit);
             self.metadata_for_doc_units
                 .insert(unit.clone(), self.files().metadata(metadata_unit));
         }
