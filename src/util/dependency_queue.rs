@@ -9,7 +9,8 @@
 //! some nodes may only require one of the outputs and can start before the
 //! whole node is finished.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::hash::Hash;
 
 use cargo_util::collections::{HashMap, HashSet};
@@ -19,6 +20,34 @@ use cargo_util::collections::{HashMap, HashSet};
 struct Dependents<N> {
     nodes: HashSet<N>,
     finished: bool,
+}
+
+/// The position in the original map makes every rank unique, so even a tie
+/// on priority never needs to compare the nodes themselves.
+#[derive(Debug)]
+struct Ready<N> {
+    rank: (usize, usize),
+    node: N,
+}
+
+impl<N> PartialEq for Ready<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank == other.rank
+    }
+}
+
+impl<N> Eq for Ready<N> {}
+
+impl<N> PartialOrd for Ready<N> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<N> Ord for Ready<N> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank.cmp(&other.rank)
+    }
 }
 
 #[derive(Debug)]
@@ -34,7 +63,7 @@ pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
     waiting: HashMap<N, (usize, usize)>,
 
     /// Ready nodes ordered by priority and then by their position in `dep_map`.
-    ready: BTreeMap<(usize, usize), N>,
+    ready: BinaryHeap<Ready<N>>,
 
     /// Stable indices for the priority graph, including nodes already dequeued.
     indices: HashMap<N, usize>,
@@ -56,7 +85,7 @@ impl<N: Hash + Eq, E: Hash + Eq, V> DependencyQueue<N, E, V> {
             dep_map: HashMap::default(),
             reverse_dep_map: HashMap::default(),
             waiting: HashMap::default(),
-            ready: BTreeMap::new(),
+            ready: BinaryHeap::new(),
             indices: HashMap::default(),
             costs: Vec::new(),
         }
@@ -135,7 +164,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
         }
         let mut visited = vec![usize::MAX; self.costs.len()];
         let mut stack = Vec::new();
-        self.ready.clear();
+        let mut ready = Vec::new();
         self.waiting.clear();
         // Capture the tie-breaker once, before any nodes are removed. The
         // previous max_by_key scan chose the last equally ranked node.
@@ -159,11 +188,14 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
             let key = node.clone();
             let rank = (priority, position);
             if *remaining == 0 {
-                self.ready.insert(rank, key);
+                ready.push(Ready { rank, node: key });
             } else {
                 self.waiting.insert(key, rank);
             }
         }
+        // Heapify the initial jobs in linear time. Later completions arrive
+        // individually and only require a push.
+        self.ready = ready.into();
     }
 
     /// Dequeues a package that is ready to be built.
@@ -171,9 +203,12 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
     /// A package is ready to be built when it has 0 un-built dependencies. If
     /// `None` is returned then no packages are ready to be built.
     pub fn dequeue(&mut self) -> Option<(N, V, usize)> {
-        let ((priority, _), key) = self.ready.pop_last()?;
-        let (_, data) = self.dep_map.remove(&key).unwrap();
-        Some((key, data, priority))
+        let Ready {
+            rank: (priority, _),
+            node,
+        } = self.ready.pop()?;
+        let (_, data) = self.dep_map.remove(&node).unwrap();
+        Some((node, data, priority))
     }
 
     /// Returns `true` if there are remaining packages to be built.
@@ -213,7 +248,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
                 // Before queue_finished there is no rank yet. That pass will
                 // enqueue all nodes that are already ready.
                 if let Some((key, rank)) = self.waiting.remove_entry(dep) {
-                    self.ready.insert(rank, key);
+                    self.ready.push(Ready { rank, node: key });
                 }
                 result.push(dep);
             }
@@ -380,6 +415,23 @@ mod test {
         for _ in 0..32 {
             assert_eq!(q.dequeue().unwrap().2, 2);
         }
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn ready_order_does_not_require_ordered_nodes() {
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
+        struct Key(u8);
+
+        let mut q = DependencyQueue::new();
+        q.queue(Key(1), (), [], 4);
+        q.queue(Key(2), (), [], 1);
+        q.queue(Key(3), (), [(Key(1), ())], 2);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((Key(1), (), 10)));
+        q.finish(&Key(1), &());
+        assert_eq!(q.dequeue(), Some((Key(3), (), 4)));
+        assert_eq!(q.dequeue(), Some((Key(2), (), 2)));
         assert!(q.is_empty());
     }
 
