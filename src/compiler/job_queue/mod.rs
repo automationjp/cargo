@@ -114,9 +114,9 @@ mod job;
 mod job_state;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, Scope};
 use std::time::Duration;
@@ -181,7 +181,7 @@ struct DrainState<'gctx> {
     messages: Arc<Queue<Message>>,
     /// Diagnostic deduplication support.
     diag_dedupe: DiagDedupe<'gctx>,
-    /// Count of warnings, used to print a summary after the job succeeds
+    /// Warning summaries retained only until each job's final completion.
     warning_count: HashMap<JobId, WarningCount>,
     active: HashMap<JobId, Unit>,
     compiled: HashSet<PackageId>,
@@ -192,8 +192,9 @@ struct DrainState<'gctx> {
     next_id: u32,
     timings: Timings<'gctx>,
 
-    /// Map from unit index to unit, for looking up dependency information.
-    index_to_unit: HashMap<UnitIndex, Unit>,
+    /// Reverse lookup for verbose explanations of dirty dependencies.
+    /// Most builds do not need to construct this map.
+    index_to_unit: Option<HashMap<UnitIndex, Unit>>,
 
     /// Tokens that are currently owned by this Cargo, and may be "associated"
     /// with a rustc process. They may also be unused, though if so will be
@@ -218,7 +219,7 @@ struct DrainState<'gctx> {
 }
 
 /// Count of warnings, used to print a summary after the job succeeds
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct WarningCount {
     /// total number of warnings
     pub total: usize,
@@ -416,7 +417,7 @@ impl<'gctx> JobQueue<'gctx> {
         job: Job,
     ) -> CargoResult<()> {
         let dependencies = build_runner.unit_deps(unit);
-        let mut queue_deps = dependencies
+        let queue_deps = dependencies
             .iter()
             .filter(|dep| {
                 // Binaries aren't actually needed to *compile* tests, just to run
@@ -436,9 +437,18 @@ impl<'gctx> JobQueue<'gctx> {
                 } else {
                     Artifact::All
                 };
-                (dep.unit.clone(), artifact)
-            })
-            .collect::<HashMap<_, _>>();
+                (&dep.unit, artifact)
+            });
+
+        // For now we use a fixed placeholder value for the cost of each unit, but
+        // in the future this could be used to allow users to provide hints about
+        // relative expected costs of units, or this could be automatically set in
+        // a smarter way using timing data from a previous compilation.
+        let cost = 100;
+
+        // Keep references while expanding the graph. Only the final queue
+        // needs to own a clone of each dependency.
+        let owned = |(unit, artifact): (&Unit, Artifact)| (unit.clone(), artifact);
 
         // This is somewhat tricky, but we may need to synthesize some
         // dependencies for this target if it requires full upstream
@@ -462,28 +472,31 @@ impl<'gctx> JobQueue<'gctx> {
         // `Metadata` propagate upwards `All` dependencies to anything that
         // transitively contains the `Metadata` edge.
         if unit.requires_upstream_objects() {
+            let mut queue_deps = queue_deps.collect::<HashMap<_, _>>();
             for dep in dependencies {
-                depend_on_deps_of_deps(build_runner, &mut queue_deps, dep.unit.clone());
+                depend_on_deps_of_deps(build_runner, &mut queue_deps, &dep.unit);
             }
+            self.queue
+                .queue(unit.clone(), job, queue_deps.into_iter().map(owned), cost);
 
-            fn depend_on_deps_of_deps(
-                build_runner: &BuildRunner<'_, '_>,
-                deps: &mut HashMap<Unit, Artifact>,
-                unit: Unit,
+            fn depend_on_deps_of_deps<'a>(
+                build_runner: &'a BuildRunner<'_, '_>,
+                deps: &mut HashMap<&'a Unit, Artifact>,
+                unit: &Unit,
             ) {
-                for dep in build_runner.unit_deps(&unit) {
-                    if deps.insert(dep.unit.clone(), Artifact::All).is_none() {
-                        depend_on_deps_of_deps(build_runner, deps, dep.unit.clone());
+                for dep in build_runner.unit_deps(unit) {
+                    if deps.insert(&dep.unit, Artifact::All).is_none() {
+                        depend_on_deps_of_deps(build_runner, deps, &dep.unit);
                     }
                 }
             }
+        } else {
+            // The artifact depends only on the two units. Repeated direct
+            // edges are identical and DependencyQueue deduplicates them.
+            self.queue
+                .queue(unit.clone(), job, queue_deps.map(owned), cost);
         }
 
-        // For now we use a fixed placeholder value for the cost of each unit, but
-        // in the future this could be used to allow users to provide hints about
-        // relative expected costs of units, or this could be automatically set in
-        // a smarter way using timing data from a previous compilation.
-        self.queue.queue(unit.clone(), job, queue_deps, 100);
         *self.counts.entry(unit.pkg.package_id()).or_insert(0) += 1;
         Ok(())
     }
@@ -517,12 +530,7 @@ impl<'gctx> JobQueue<'gctx> {
             progress,
             next_id: 0,
             timings: self.timings,
-            index_to_unit: build_runner
-                .bcx
-                .unit_to_index
-                .iter()
-                .map(|(unit, &index)| (index, unit.clone()))
-                .collect(),
+            index_to_unit: None,
             tokens: Vec::new(),
             pending_queue: Vec::new(),
             print: DiagnosticPrinter::new(
@@ -565,6 +573,19 @@ impl<'gctx> JobQueue<'gctx> {
     }
 }
 
+/// A fresh batch comes out of DependencyQueue in descending priority.
+/// Reverse the order of the priority groups in place, preserving dequeue
+/// order within ties, without repeatedly moving the whole pending queue.
+fn order_pending_batch<U, J>(batch: &mut [(U, J, usize)]) {
+    if batch.first().map(|job| job.2) == batch.last().map(|job| job.2) {
+        return;
+    }
+    batch.reverse();
+    for group in batch.chunk_by_mut(|a, b| a.2 == b.2) {
+        group.reverse();
+    }
+}
+
 impl<'gctx> DrainState<'gctx> {
     fn spawn_work_if_possible<'s>(
         &mut self,
@@ -576,19 +597,23 @@ impl<'gctx> DrainState<'gctx> {
         // possible that can run. Note that this is also the point where we
         // start requesting job tokens. Each job after the first needs to
         // request a token.
+        let was_empty = self.pending_queue.is_empty();
         while let Some((unit, job, priority)) = self.queue.dequeue() {
-            // We want to keep the pieces of work in the `pending_queue` sorted
-            // by their priorities, and insert the current job at its correctly
-            // sorted position: following the lower priority jobs, and the ones
-            // with the same priority (since they were dequeued before the
-            // current one, we also keep that relation).
-            let idx = self
-                .pending_queue
-                .partition_point(|&(_, _, p)| p <= priority);
-            self.pending_queue.insert(idx, (unit, job, priority));
+            let pending = &mut self.pending_queue;
+            if was_empty || pending.last().is_some_and(|&(_, _, p)| p <= priority) {
+                pending.push((unit, job, priority));
+            } else {
+                // Insert after earlier jobs at the same priority.
+                let idx = pending.partition_point(|&(_, _, p)| p <= priority);
+                pending.insert(idx, (unit, job, priority));
+            }
             if self.active.len() + self.pending_queue.len() > 1 {
                 jobserver_helper.request_token();
             }
+        }
+
+        if was_empty {
+            order_pending_batch(&mut self.pending_queue);
         }
 
         // Now that we've learned of all possible work that we can execute
@@ -604,12 +629,7 @@ impl<'gctx> DrainState<'gctx> {
             // NOTE: An error here will drop the job without starting it.
             // That should be OK, since we want to exit as soon as
             // possible during an error.
-            self.note_working_on(
-                build_runner.bcx.gctx,
-                build_runner.bcx.ws.root(),
-                &unit,
-                job.freshness(),
-            )?;
+            self.note_working_on(build_runner.bcx, &unit, job.freshness())?;
             self.run(&unit, job, build_runner, scope);
         }
 
@@ -689,14 +709,12 @@ impl<'gctx> DrainState<'gctx> {
                         trace!("end: {:?}", id);
                         self.finished += 1;
                         let unit = self.active.remove(&id).unwrap();
-                        // An error could add an entry for a `Unit`
-                        // with 0 warnings but having fixable
-                        // warnings be disallowed
+                        // Consume the summary only on final completion. An error
+                        // can create an entry with zero warnings; discard it too.
                         let count = self
                             .warning_count
-                            .get(&id)
-                            .filter(|count| 0 < count.total)
-                            .cloned();
+                            .remove(&id)
+                            .filter(|count| count.total > 0);
                         if let Some(count) = count {
                             let denied_warnings =
                                 warning_handling == WarningHandling::Deny && 0 < count.lints;
@@ -734,7 +752,7 @@ impl<'gctx> DrainState<'gctx> {
                             .lock()
                             .unwrap()
                             .insert(build_runner.files().metadata(&unit).unit_id());
-                        self.queue.finish(&unit, &artifact);
+                        self.queue.finish_untracked(&unit, &artifact);
                     }
                     Err(error) => {
                         let show_warnings = true;
@@ -783,28 +801,27 @@ impl<'gctx> DrainState<'gctx> {
     }
 
     // This will also tick the progress bar as appropriate
-    fn wait_for_events(&mut self) -> Vec<Message> {
+    fn wait_for_events(&mut self, events: &mut VecDeque<Message>) {
         // Drain all events at once to avoid displaying the progress bar
         // unnecessarily. If there's no events we actually block waiting for
         // an event, but we keep a "heartbeat" going to allow `record_cpu`
         // to run above to calculate CPU usage over time. To do this we
         // listen for a message with a timeout, and on timeout we run the
         // previous parts of the loop again.
-        let mut events = self.messages.try_pop_all();
+        self.messages.take_batch(events);
         if events.is_empty() {
             loop {
                 self.tick_progress();
                 self.tokens.truncate(self.active.len() - 1);
                 match self.messages.pop(Duration::from_millis(500)) {
                     Some(message) => {
-                        events.push(message);
+                        events.push_back(message);
                         break;
                     }
                     None => continue,
                 }
             }
         }
-        events
     }
 
     /// This is the "main" loop, where Cargo does all work to run the
@@ -833,6 +850,7 @@ impl<'gctx> DrainState<'gctx> {
         // and then immediately return (or keep going, if requested by the build
         // config).
         let mut errors = ErrorsDuringDrain { count: 0 };
+        let mut events = VecDeque::new();
         // CAUTION! Do not use `?` or break out of the loop early. Every error
         // must be handled in such a way that the loop is still allowed to
         // drain event messages.
@@ -854,7 +872,8 @@ impl<'gctx> DrainState<'gctx> {
             // jobserver interface is architected we may acquire a token that we
             // don't actually use, and if this happens just relinquish it back
             // to the jobserver itself.
-            for event in self.wait_for_events() {
+            self.wait_for_events(&mut events);
+            for event in events.drain(..) {
                 if let Err(event_err) = self.handle_event(build_runner, event) {
                     self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, event_err);
                 }
@@ -973,43 +992,46 @@ impl<'gctx> DrainState<'gctx> {
         // information.
         self.timings.record_cpu();
 
-        let active_names = self
-            .active
-            .values()
-            .map(|u| self.name_for_progress(u))
-            .collect::<Vec<_>>();
-        let _ = self.progress.tick_now(
-            self.finished,
-            self.total_units,
-            &format!(": {}", active_names.join(", ")),
-        );
+        if !self.progress.is_enabled() {
+            return;
+        }
+        let mut message = String::from(": ");
+        for (i, unit) in self.active.values().enumerate() {
+            if i > 0 {
+                message.push_str(", ");
+            }
+            let (name, suffix) = Self::name_for_progress(unit);
+            message.push_str(name);
+            message.push_str(suffix);
+        }
+        let _ = self
+            .progress
+            .tick_now(self.finished, self.total_units, &message);
     }
 
-    fn name_for_progress(&self, unit: &Unit) -> String {
-        let pkg_name = unit.pkg.name();
+    fn name_for_progress(unit: &Unit) -> (&str, &'static str) {
+        let pkg_name = unit.pkg.name().as_str();
         let target_name = unit.target.name();
         match unit.mode {
-            CompileMode::Doc { .. } => format!("{}(doc)", pkg_name),
-            CompileMode::RunCustomBuild => format!("{}(build)", pkg_name),
+            CompileMode::Doc { .. } => (pkg_name, "(doc)"),
+            CompileMode::RunCustomBuild => (pkg_name, "(build)"),
             CompileMode::Test | CompileMode::Check { test: true } => match unit.target.kind() {
-                TargetKind::Lib(_) => format!("{}(test)", target_name),
+                TargetKind::Lib(_) => (target_name, "(test)"),
                 TargetKind::CustomBuild => panic!("cannot test build script"),
-                TargetKind::Bin => format!("{}(bin test)", target_name),
-                TargetKind::Test => format!("{}(test)", target_name),
-                TargetKind::Bench => format!("{}(bench)", target_name),
+                TargetKind::Bin => (target_name, "(bin test)"),
+                TargetKind::Test => (target_name, "(test)"),
+                TargetKind::Bench => (target_name, "(bench)"),
                 TargetKind::ExampleBin | TargetKind::ExampleLib(_) => {
-                    format!("{}(example test)", target_name)
+                    (target_name, "(example test)")
                 }
             },
             _ => match unit.target.kind() {
-                TargetKind::Lib(_) => pkg_name.to_string(),
-                TargetKind::CustomBuild => format!("{}(build.rs)", pkg_name),
-                TargetKind::Bin => format!("{}(bin)", target_name),
-                TargetKind::Test => format!("{}(test)", target_name),
-                TargetKind::Bench => format!("{}(bench)", target_name),
-                TargetKind::ExampleBin | TargetKind::ExampleLib(_) => {
-                    format!("{}(example)", target_name)
-                }
+                TargetKind::Lib(_) => (pkg_name, ""),
+                TargetKind::CustomBuild => (pkg_name, "(build.rs)"),
+                TargetKind::Bin => (target_name, "(bin)"),
+                TargetKind::Test => (target_name, "(test)"),
+                TargetKind::Bench => (target_name, "(bench)"),
+                TargetKind::ExampleBin | TargetKind::ExampleLib(_) => (target_name, "(example)"),
             },
         }
     }
@@ -1232,6 +1254,10 @@ impl<'gctx> DrainState<'gctx> {
                 unit.show_warnings(build_runner.bcx.gctx),
             )?;
         }
+        if build_runner.bcx.logger.is_none() {
+            self.queue.finish_untracked(unit, &artifact);
+            return Ok(());
+        }
         let unblocked = self.queue.finish(unit, &artifact);
         match artifact {
             Artifact::All => self.timings.unit_finished(build_runner, id, unblocked),
@@ -1253,11 +1279,11 @@ impl<'gctx> DrainState<'gctx> {
     // out any more information for a package after we've printed it once.
     fn note_working_on(
         &mut self,
-        gctx: &GlobalContext,
-        ws_root: &Path,
+        bcx: &BuildContext<'_, '_>,
         unit: &Unit,
         fresh: &Freshness,
     ) -> CargoResult<()> {
+        let gctx = bcx.gctx;
         if (self.compiled.contains(&unit.pkg.package_id())
             && !unit.mode.is_doc()
             && !unit.mode.is_doc_scrape())
@@ -1273,7 +1299,13 @@ impl<'gctx> DrainState<'gctx> {
             Dirty(dirty_reason) => {
                 if !dirty_reason.is_fresh_build() {
                     gctx.shell().verbose(|shell| {
-                        dirty_reason.present_to(shell, unit, ws_root, &self.index_to_unit)
+                        let index_to_unit = self.index_to_unit.get_or_insert_with(|| {
+                            bcx.unit_to_index
+                                .iter()
+                                .map(|(unit, &index)| (index, unit.clone()))
+                                .collect()
+                        });
+                        dirty_reason.present_to(shell, unit, bcx.ws.root(), index_to_unit)
                     })?;
                 }
 
@@ -1344,6 +1376,32 @@ impl ErrorsDuringDrain {
             0 => None,
             1 => Some(format_err!("1 job failed")),
             n => Some(format_err!("{} jobs failed", n)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_pending_batch;
+
+    #[test]
+    fn fresh_batches_preserve_dequeue_order_within_priorities() {
+        for priorities in [
+            &[][..],
+            &[0],
+            &[3, 3, 3],
+            &[9, 7, 6, 3, 0],
+            &[usize::MAX, usize::MAX, 7, 2, 2, 2, 1, 0, 0],
+        ] {
+            let mut batch: Vec<_> = priorities
+                .iter()
+                .enumerate()
+                .map(|(id, &priority)| (id, (), priority))
+                .collect();
+            let mut expected = batch.clone();
+            expected.sort_by_key(|job| job.2);
+            order_pending_batch(&mut batch);
+            assert_eq!(batch, expected);
         }
     }
 }

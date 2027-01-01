@@ -9,6 +9,7 @@ from pathlib import Path
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 import collect_packs
 import offline
@@ -24,7 +25,7 @@ class Offline(unittest.TestCase):
         self.archive = self.root / "fixture-1.0.0.crate"
         self.seed()
 
-    def seed(self, extra=None):
+    def seed(self, extra=None, *, files=()):
         with tarfile.open(self.archive, "w:gz") as bundle:
             data = b'[package]\nname="fixture"\nversion="1.0.0"\n'
             item = tarfile.TarInfo("fixture-1.0.0/Cargo.toml")
@@ -34,6 +35,10 @@ class Offline(unittest.TestCase):
             item = tarfile.TarInfo("fixture-1.0.0/src/lib.rs")
             item.size = len(source)
             bundle.addfile(item, io.BytesIO(source))
+            for name, payload in files:
+                item = tarfile.TarInfo(f"fixture-1.0.0/{name}")
+                item.size = len(payload)
+                bundle.addfile(item, io.BytesIO(payload))
             if extra:
                 bundle.addfile(extra)
         self.lock.write_text(f"""
@@ -61,6 +66,34 @@ checksum = "{hashlib.sha256(self.archive.read_bytes()).hexdigest()}"
         })
         with self.assertRaises(FileExistsError):
             self.stage()
+
+    def test_member_checksums_without_staged_file_rehashes(self):
+        files = {"empty": b"", "src/data.bin": bytes(range(256)) * 1024 + b"tail"}
+        self.seed(files=files.items())
+        with mock.patch.object(offline, "sha256", wraps=offline.sha256) as hash_file:
+            self.assertEqual(self.stage(), 0)
+        # Only the original archive is hashed by path during the audit.
+        hash_file.assert_called_once_with(self.archive)
+        package = self.out / "fixture-1.0.0"
+        checksums = json.loads((package / ".cargo-checksum.json").read_bytes())["files"]
+        for name, payload in files.items():
+            self.assertEqual((package / name).read_bytes(), payload)
+            self.assertEqual(checksums[name], hashlib.sha256(payload).hexdigest())
+
+    def test_short_member_write_is_not_published(self):
+        original_open = Path.open
+
+        def short_write(path, mode="r", *args, **kwargs):
+            file = original_open(path, mode, *args, **kwargs)
+            if mode == "xb" and path.name == "lib.rs":
+                write = file.write
+                file.write = lambda block: write(block[:1])
+            return file
+
+        with mock.patch.object(Path, "open", short_write):
+            with self.assertRaisesRegex(OSError, "short write"):
+                self.stage()
+        self.assertFalse(self.out.exists())
 
     def test_locked_smoke(self):
         before = self.lock.read_text().replace(

@@ -5796,6 +5796,80 @@ fn pipelining_works() {
 }
 
 #[cargo_test]
+fn pipelining_with_overlapping_direct_dependencies_and_a_build_script() {
+    let foo = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                bar = { path = "bar" }
+
+                [target.'cfg(all())'.dependencies]
+                bar = { path = "bar" }
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo:rustc-env=FOO_MARKER=ready"); }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> u8 { let _ = env!("FOO_MARKER"); bar::value() }"#,
+        )
+        .file("src/main.rs", "fn main() { assert_eq!(foo::value(), 42); }")
+        .file("bar/Cargo.toml", &basic_lib_manifest("bar"))
+        .file("bar/src/lib.rs", "pub fn value() -> u8 { 42 }")
+        .build();
+
+    foo.cargo("build").run();
+}
+
+#[cargo_test]
+fn pipelining_links_shared_and_direct_upstream_objects() {
+    let foo = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                bar = { path = "bar" }
+                shared = { path = "shared" }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "fn main() { assert_eq!(bar::value(), shared::value()); }",
+        )
+        .file(
+            "bar/Cargo.toml",
+            r#"
+                [package]
+                name = "bar"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                shared = { path = "../shared" }
+            "#,
+        )
+        .file("bar/src/lib.rs", "pub fn value() -> u8 { shared::value() }")
+        .file("shared/Cargo.toml", &basic_lib_manifest("shared"))
+        .file("shared/src/lib.rs", "pub fn value() -> u8 { 42 }")
+        .build();
+
+    foo.cargo("build").run();
+}
+
+#[cargo_test]
 fn pipelining_big_graph() {
     // Create a crate graph of the form {a,b}{0..29}, where {a,b}(n) depend on {a,b}(n+1)
     // Then have `foo`, a binary crate, depend on the whole thing.
@@ -7015,6 +7089,22 @@ fn should_not_include_direct_deps_paths_in_rustc_args() {
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]].unordered())
+        .run();
+
+    // When the same unit is both direct and indirect, it still needs one -L path.
+    let manifest = p.read_file("Cargo.toml");
+    p.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\n[dependencies.my-indirect-dep]\npath = 'my-indirect-dep'\n"),
+    );
+    p.change_file(
+        "src/main.rs",
+        "fn main() { my_direct_dep::value_from_direct(); my_indirect_dep::value_from_indirect(); }",
+    );
+    p.cargo("-v build")
+        .with_stderr_contains(
+            "[RUNNING] `rustc --crate-name foo [..] --out-dir [ROOT]/foo/target/debug/build/foo/[HASH]/out -L dependency=[ROOT]/foo/target/debug/build/my-indirect-dep/[HASH]/out --extern [..]`",
+        )
         .run();
 }
 

@@ -1873,30 +1873,28 @@ fn dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<Pa
         _ => false,
     };
 
-    let mut indirect = HashSet::default();
-    let mut visited = HashSet::default();
-    let mut stack: Vec<&Unit> = direct
-        .iter()
-        .filter(|d| !d.unit.target.is_custom_build())
-        .map(|d| &d.unit)
-        .collect();
+    // Borrow units from the graph and record whether each was reached indirectly.
+    // A direct dependency reached again through another unit needs a search path.
+    // Only push a unit onto the stack on its first insertion.
+    let mut indirect = HashMap::default();
+    indirect.reserve(direct.len());
+    let mut stack = Vec::with_capacity(direct.len());
+    for dep in direct {
+        let u = &dep.unit;
+        if u.target.is_custom_build() || is_proc_macro(u) {
+            continue;
+        }
+        if indirect.insert(u, false).is_none() {
+            stack.push(u);
+        }
+    }
     while let Some(u) = stack.pop() {
-        if !visited.insert(u.clone()) {
-            continue;
-        }
-        if is_proc_macro(u) {
-            continue;
-        }
         for dep in build_runner.unit_deps(u) {
             let v = &dep.unit;
             if v.target.is_custom_build() {
                 continue;
             }
-            indirect.insert(v.clone());
-            if is_proc_macro(v) {
-                continue;
-            }
-            if !visited.contains(v) {
+            if indirect.insert(v, true).is_none() && !is_proc_macro(v) {
                 stack.push(v);
             }
         }
@@ -1904,7 +1902,8 @@ fn dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<Pa
 
     let mut paths: Vec<PathBuf> = indirect
         .into_iter()
-        .map(|u| build_runner.files().out_dir(&u))
+        .filter(|(_, is_indirect)| *is_indirect)
+        .map(|(u, _)| build_runner.files().out_dir(u))
         .collect();
 
     // We are in the hot path that needs to always run (even for rebuilds)

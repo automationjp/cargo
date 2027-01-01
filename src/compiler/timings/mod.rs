@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use cargo_util::collections::HashMap;
 use cargo_util::paths;
 
-use super::CompileMode;
 use super::Unit;
 use super::UnitIndex;
 use crate::compiler::BuildContext;
@@ -36,13 +35,8 @@ pub struct Timings<'gctx> {
     enabled: bool,
     /// When Cargo started.
     start: Instant,
-    /// A summary of the root units.
-    ///
-    /// A map from unit to index.
-    unit_to_index: HashMap<Unit, UnitIndex>,
-    /// Units that are in the process of being built.
-    /// When they finished, they are moved to `unit_times`.
-    active: HashMap<JobId, Unit>,
+    /// Stable indices used for all subsequent messages about active jobs.
+    active: HashMap<JobId, UnitIndex>,
     /// Last recorded state of the system's CPUs and when it happened
     last_cpu_state: Option<State>,
     last_cpu_recording: Instant,
@@ -92,7 +86,6 @@ impl<'gctx> Timings<'gctx> {
                 gctx: bcx.gctx,
                 enabled,
                 start,
-                unit_to_index: HashMap::default(),
                 active: HashMap::default(),
                 last_cpu_state: None,
                 last_cpu_recording: Instant::now(),
@@ -112,7 +105,6 @@ impl<'gctx> Timings<'gctx> {
             gctx: bcx.gctx,
             enabled,
             start,
-            unit_to_index: bcx.unit_to_index.clone(),
             active: HashMap::default(),
             last_cpu_state,
             last_cpu_recording: Instant::now(),
@@ -125,31 +117,14 @@ impl<'gctx> Timings<'gctx> {
         let Some(logger) = build_runner.bcx.logger else {
             return;
         };
-        let mut target = if unit.target.is_lib()
-            && matches!(unit.mode, CompileMode::Build | CompileMode::Check { .. })
-        {
-            // Special case for brevity, since most dependencies hit this path.
-            "".to_string()
-        } else {
-            format!(" {}", unit.target.description_named())
-        };
-        match unit.mode {
-            CompileMode::Test => target.push_str(" (test)"),
-            CompileMode::Build => {}
-            CompileMode::Check { test: true } => target.push_str(" (check-test)"),
-            CompileMode::Check { test: false } => target.push_str(" (check)"),
-            CompileMode::Doc { .. } => target.push_str(" (doc)"),
-            CompileMode::Doctest => target.push_str(" (doc test)"),
-            CompileMode::Docscrape => target.push_str(" (doc scrape)"),
-            CompileMode::RunCustomBuild => target.push_str(" (run)"),
-        }
         let start = self.start.elapsed().as_secs_f64();
+        let index = build_runner.bcx.unit_to_index[&unit];
         logger.log(LogMessage::UnitStarted {
-            index: self.unit_to_index[&unit],
+            index,
             elapsed: start,
         });
 
-        assert!(self.active.insert(id, unit).is_none());
+        assert!(self.active.insert(id, index).is_none());
     }
 
     /// Mark that the `.rmeta` file as generated.
@@ -165,14 +140,17 @@ impl<'gctx> Timings<'gctx> {
         // `id` may not always be active. "fresh" units unconditionally
         // generate `Message::Finish`, but this active map only tracks dirty
         // units.
-        let Some(unit) = self.active.get(&id) else {
+        let Some(&index) = self.active.get(&id) else {
             return;
         };
         let elapsed = self.start.elapsed().as_secs_f64();
 
-        let unblocked = unblocked.iter().map(|u| self.unit_to_index[u]).collect();
+        let unblocked = unblocked
+            .iter()
+            .map(|u| build_runner.bcx.unit_to_index[u])
+            .collect();
         logger.log(LogMessage::UnitRmetaFinished {
-            index: self.unit_to_index[unit],
+            index,
             elapsed,
             unblocked,
         });
@@ -189,14 +167,17 @@ impl<'gctx> Timings<'gctx> {
             return;
         };
         // See note above in `unit_rmeta_finished`, this may not always be active.
-        let Some(unit) = self.active.remove(&id) else {
+        let Some(index) = self.active.remove(&id) else {
             return;
         };
         let elapsed = self.start.elapsed().as_secs_f64();
 
-        let unblocked = unblocked.iter().map(|u| self.unit_to_index[u]).collect();
+        let unblocked = unblocked
+            .iter()
+            .map(|u| build_runner.bcx.unit_to_index[u])
+            .collect();
         logger.log(LogMessage::UnitFinished {
-            index: self.unit_to_index[&unit],
+            index,
             elapsed,
             unblocked,
         });
@@ -212,12 +193,11 @@ impl<'gctx> Timings<'gctx> {
         let Some(logger) = build_runner.bcx.logger else {
             return;
         };
-        let Some(unit) = self.active.get(&id) else {
+        let Some(&index) = self.active.get(&id) else {
             return;
         };
         let elapsed = self.start.elapsed().as_secs_f64();
 
-        let index = self.unit_to_index[&unit];
         let section = section_timing.name.clone();
         logger.log(match section_timing.event {
             SectionTimingEvent::Start => LogMessage::UnitSectionStarted {
@@ -238,13 +218,10 @@ impl<'gctx> Timings<'gctx> {
         let Some(logger) = build_runner.bcx.logger else {
             return;
         };
-        let Some(unit) = self.active.get(&id) else {
+        let Some(&index) = self.active.get(&id) else {
             return;
         };
-        logger.log(LogMessage::UnitPeakMemory {
-            index: self.unit_to_index[unit],
-            bytes,
-        });
+        logger.log(LogMessage::UnitPeakMemory { index, bytes });
     }
 
     /// Take a sample of CPU usage

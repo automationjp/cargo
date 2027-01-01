@@ -80,12 +80,16 @@ def unpack(archive, stem, digest, directory):
                 continue
             destination = directory / path
             destination.parent.mkdir(parents=True, exist_ok=True)
+            # Record the bytes from the verified archive as they are staged.
+            member_hash = hashlib.sha256()
             with destination.open("xb") as output, bundle.extractfile(item) as source:
                 while block := source.read(128 * 1024):
-                    output.write(block)
+                    if output.write(block) != len(block):
+                        raise OSError(f"short write to {destination}")
+                    member_hash.update(block)
             if item.mode & 0o111:
                 destination.chmod(0o755)
-            checksums[path.relative_to(stem).as_posix()] = sha256(destination)
+            checksums[path.relative_to(stem).as_posix()] = member_hash.hexdigest()
     with (package / "Cargo.toml").open("rb") as file:
         identity = tomllib.load(file)["package"]
     if f"{identity['name']}-{identity['version']}" != stem:
