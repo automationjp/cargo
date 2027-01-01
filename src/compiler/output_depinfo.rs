@@ -10,6 +10,7 @@ use cargo_util::paths;
 use cargo_util::paths::normalize_path;
 use tracing::debug;
 
+use super::build_runner::OutputFile;
 use super::{BuildRunner, FileFlavor, Unit, fingerprint};
 use crate::util::{CargoResult, internal};
 
@@ -115,6 +116,15 @@ fn add_deps_for_unit<'unit, 'graph: 'unit>(
     Ok(())
 }
 
+fn dep_info_targets(outputs: &[OutputFile]) -> impl Iterator<Item = &Path> {
+    outputs.iter().filter_map(|output| match output.flavor {
+        FileFlavor::DebugInfo | FileFlavor::Auxiliary | FileFlavor::Sbom | FileFlavor::Unremap => {
+            None
+        }
+        _ => output.hardlink.as_deref(),
+    })
+}
+
 /// Save a `.d` dep-info file for the given unit. This is the third kind of
 /// dep-info mentioned in [`fingerprint`] module.
 ///
@@ -134,9 +144,6 @@ fn add_deps_for_unit<'unit, 'graph: 'unit>(
 /// [`fingerprint`]: super::fingerprint#dep-info-files
 pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<()> {
     let bcx = build_runner.bcx;
-    let mut deps = BTreeSet::new();
-    let mut visited = HashSet::default();
-    let success = add_deps_for_unit(&mut deps, build_runner, unit, &mut visited).is_ok();
     // Every dependency and output uses the same base. Check the original
     // path before normalization, including any components removed by `..`.
     let basedir = match &bcx.gctx.build_config()?.dep_info_basedir {
@@ -149,6 +156,18 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
         None => None,
     };
     let basedir = basedir.as_deref();
+    // Tests, checks and intermediate rlibs often have no uplifted output.
+    // Avoid traversing the local dependency graph and reading its fingerprints
+    // when there is no external dep-info file to write or remove.
+    let outputs = build_runner.outputs(unit)?;
+    let mut targets = dep_info_targets(&outputs).peekable();
+    if targets.peek().is_none() {
+        return Ok(());
+    }
+
+    let mut deps = BTreeSet::new();
+    let mut visited = HashSet::default();
+    let success = add_deps_for_unit(&mut deps, build_runner, unit, &mut visited).is_ok();
     // Render the common part of the rule once, including make's space escapes.
     let mut prerequisites = String::from(":");
     for dep in deps {
@@ -157,35 +176,55 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
     }
     prerequisites.push('\n');
 
-    for output in build_runner.outputs(unit)?.iter().filter(|o| {
-        !matches!(
-            o.flavor,
-            FileFlavor::DebugInfo | FileFlavor::Auxiliary | FileFlavor::Sbom | FileFlavor::Unremap
-        )
-    }) {
-        if let Some(ref link_dst) = output.hardlink {
-            let output_path = link_dst.with_extension("d");
-            if success {
-                let target_fn = render_filename(link_dst, basedir)?;
+    for link_dst in targets {
+        let output_path = link_dst.with_extension("d");
+        if success {
+            let target_fn = render_filename(link_dst, basedir)?;
 
-                // Compare exactly what Cargo writes. Parsing as rustc dep-info would
-                // unescape spaces and discard the target on the left of the colon.
-                if paths::read_bytes(&output_path).is_ok_and(|old| {
-                    old.strip_prefix(target_fn.as_bytes()) == Some(prerequisites.as_bytes())
-                }) {
-                    continue;
-                }
-                let mut outfile = paths::create(output_path)?;
-                outfile.write_all(target_fn.as_bytes())?;
-                outfile.write_all(prerequisites.as_bytes())?;
-
-            // dep-info generation failed, so delete output file. This will
-            // usually cause the build system to always rerun the build
-            // rule, which is correct if inefficient.
-            } else if output_path.exists() {
-                paths::remove_file(output_path)?;
+            // Compare exactly what Cargo writes. Parsing as rustc dep-info would
+            // unescape spaces and discard the target on the left of the colon.
+            if paths::read_bytes(&output_path).is_ok_and(|old| {
+                old.strip_prefix(target_fn.as_bytes()) == Some(prerequisites.as_bytes())
+            }) {
+                continue;
             }
+            let mut outfile = paths::create(output_path)?;
+            outfile.write_all(target_fn.as_bytes())?;
+            outfile.write_all(prerequisites.as_bytes())?;
+
+        // dep-info generation failed, so delete output file. This will
+        // usually cause the build system to always rerun the build
+        // rule, which is correct if inefficient.
+        } else if output_path.exists() {
+            paths::remove_file(output_path)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_uplifted_primary_outputs_need_dependencies() {
+        let file = |flavor, link: Option<&str>| OutputFile {
+            path: "raw".into(),
+            hardlink: link.map(PathBuf::from),
+            export_path: Some("exported".into()),
+            flavor,
+        };
+        let mut outputs = vec![
+            file(FileFlavor::Normal, None),
+            file(FileFlavor::Linkable, None),
+            file(FileFlavor::DebugInfo, Some("debug")),
+            file(FileFlavor::Auxiliary, Some("aux")),
+            file(FileFlavor::Sbom, Some("sbom")),
+            file(FileFlavor::Unremap, Some("unremap")),
+        ];
+        assert!(dep_info_targets(&outputs).next().is_none());
+        outputs.push(file(FileFlavor::Linkable, Some("lib")));
+        outputs.push(file(FileFlavor::Normal, Some("bin")));
+        assert!(dep_info_targets(&outputs).eq([Path::new("lib"), Path::new("bin")]));
+    }
 }
