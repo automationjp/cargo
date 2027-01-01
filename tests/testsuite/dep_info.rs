@@ -763,3 +763,98 @@ fn no_trailing_separator_after_package_root_proc_macro() {
 "#]],
     );
 }
+
+#[cargo_test]
+fn shared_transitive_source_appears_once() {
+    let manifest = |name: &str| {
+        format!(
+            "{}\n[dependencies]\nshared = {{ path = '../shared' }}",
+            basic_manifest(name, "0.1.0")
+        )
+    };
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "root"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                left = { path = "left" }
+                right = { path = "right" }
+            "#,
+        )
+        .file("src/main.rs", "fn main() { left::f(); right::f(); }")
+        .file("shared/Cargo.toml", &basic_manifest("shared", "0.1.0"))
+        .file("shared/src/lib.rs", "pub fn f() {}")
+        .file("shared/src/extra.rs", "")
+        .file("left/Cargo.toml", &manifest("left"))
+        .file("left/src/lib.rs", "extern crate shared; pub use shared::f;")
+        .file("right/Cargo.toml", &manifest("right"))
+        .file(
+            "right/src/lib.rs",
+            "extern crate shared; pub use shared::f;",
+        )
+        .build();
+
+    let dep_info = p.bin("root").with_extension("d");
+    p.cargo("build").run();
+    assert!(!p.read_file(&dep_info).contains("extra.rs"));
+    p.change_file("shared/src/lib.rs", "mod extra; pub fn f() {}");
+    p.cargo("build").run();
+    let updated = p.read_file(&dep_info);
+    assert_eq!(updated.matches("extra.rs").count(), 1, "{updated}");
+}
+
+#[cargo_test]
+fn normalized_dep_info_base_with_spaces() {
+    let p = project()
+        .file(
+            "src/main.rs",
+            r#"fn main() { let _ = include_str!("with space.txt"); }"#,
+        )
+        .file("src/with space.txt", "value")
+        .file(
+            ".cargo/config.toml",
+            "[build]\ndep-info-basedir = 'src/./unused/..'\n",
+        )
+        .build();
+
+    p.cargo("build").run();
+    let deps = p.read_file(p.bin("foo").with_extension("d"));
+    let target = p.bin("foo").display().to_string().replace(' ', "\\ ");
+    assert_eq!(deps, format!("{target}: main.rs with\\ space.txt\n"));
+}
+
+#[cargo_test]
+fn unchanged_escaped_dependency_preserves_timestamp() {
+    let p = project()
+        .file(
+            "src/main.rs",
+            r#"fn main() { let _ = include_str!("with space.txt"); }"#,
+        )
+        .file("src/with space.txt", "input")
+        .build();
+    p.cargo("build").run();
+    let path = p.bin("foo").with_extension("d");
+    assert!(p.read_file(&path).contains("with\\ space.txt"));
+    // Avoid relying on clock granularity when builds finish close together.
+    filetime::set_file_mtime(&path, FileTime::from_unix_time(1_000_000_000, 0)).unwrap();
+    let stamp = path.metadata().unwrap().modified().unwrap();
+    p.cargo("build").run();
+    assert_eq!(stamp, path.metadata().unwrap().modified().unwrap());
+}
+
+#[cargo_test]
+fn stale_dep_info_target_is_replaced() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    p.cargo("build").run();
+    let path = p.bin("foo").with_extension("d");
+    let expected = p.read_file(&path);
+    let (_, deps) = expected.split_once(": ").unwrap();
+    std::fs::write(&path, format!("stale: {deps}")).unwrap();
+    p.cargo("build").run();
+    assert_eq!(p.read_file(&path), expected);
+}

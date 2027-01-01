@@ -125,6 +125,12 @@ impl EncodedDepInfo {
         }
 
         let nfiles = read_usize(bytes)?;
+        // Validate counts against the smallest possible records before
+        // reserving space. The file table is followed by the env count.
+        // Each path has a type, a u32 length and a checksum flag.
+        if nfiles > bytes.len().checked_sub(4)? / 6 {
+            return None;
+        }
         let mut files = Vec::with_capacity(nfiles);
         for _ in 0..nfiles {
             let ty = match read_u8(bytes)? {
@@ -135,20 +141,22 @@ impl EncodedDepInfo {
             };
             let path_bytes = read_bytes(bytes)?;
             let path = paths::bytes2path(path_bytes).ok()?;
-            let has_checksum = read_bool(bytes)?;
-            let checksum_info = has_checksum
-                .then(|| {
-                    let file_len = read_u64(bytes);
-                    let checksum_string = read_bytes(bytes)
-                        .map(Vec::from)
-                        .and_then(|v| String::from_utf8(v).ok());
-                    file_len.zip(checksum_string)
-                })
-                .flatten();
+            let checksum_info = match read_u8(bytes)? {
+                0 => None,
+                1 => Some((
+                    read_u64(bytes)?,
+                    str::from_utf8(read_bytes(bytes)?).ok()?.to_owned(),
+                )),
+                _ => return None,
+            };
             files.push((ty, path, checksum_info));
         }
 
         let nenv = read_usize(bytes)?;
+        // Each environment variable has at least a key length and a flag.
+        if nenv > bytes.len() / 5 {
+            return None;
+        }
         let mut env = Vec::with_capacity(nenv);
         for _ in 0..nenv {
             let key = str::from_utf8(read_bytes(bytes)?).ok()?.to_string();
@@ -159,13 +167,13 @@ impl EncodedDepInfo {
             };
             env.push((key, val));
         }
-        return Some(EncodedDepInfo { files, env });
+        return bytes.is_empty().then_some(EncodedDepInfo { files, env });
 
         /// See [`EncodedDepInfo`] for why a magic marker exists.
         fn read_magic_marker(bytes: &mut &[u8]) -> Option<()> {
-            let _size = read_usize(bytes)?;
+            let size = read_usize(bytes)?;
             let path_type = read_u8(bytes)?;
-            if path_type != u8::MAX {
+            if size != 1 || path_type != u8::MAX {
                 // Old depinfo. Give up parsing it.
                 None
             } else {
@@ -183,10 +191,6 @@ impl EncodedDepInfo {
             let ret = bytes.get(..8)?;
             *bytes = &bytes[8..];
             Some(u64::from_le_bytes(ret.try_into().unwrap()))
-        }
-
-        fn read_bool(bytes: &mut &[u8]) -> Option<bool> {
-            read_u8(bytes).map(|b| b != 0)
         }
 
         fn read_u8(bytes: &mut &[u8]) -> Option<u8> {
@@ -486,11 +490,7 @@ pub fn parse_dep_info(
     ws_root: &Path,
     dep_info: &Path,
 ) -> CargoResult<Option<RustcDepInfo>> {
-    let Ok(data) = paths::read_bytes(dep_info) else {
-        return Ok(None);
-    };
-    let Some(info) = EncodedDepInfo::parse(&data) else {
-        tracing::warn!("failed to parse cargo's dep-info at {:?}", dep_info);
+    let Some(info) = read_encoded_dep_info(dep_info) else {
         return Ok(None);
     };
     let mut ret = RustcDepInfo::default();
@@ -505,6 +505,31 @@ pub fn parse_dep_info(
             )
         }));
     Ok(Some(ret))
+}
+
+fn read_encoded_dep_info(dep_info: &Path) -> Option<EncodedDepInfo> {
+    let data = paths::read_bytes(dep_info).ok()?;
+    let info = EncodedDepInfo::parse(&data);
+    if info.is_none() {
+        tracing::warn!("failed to parse cargo's dep-info at {:?}", dep_info);
+    }
+    info
+}
+
+/// External dep-info already deduplicates paths in a sorted set. Feed it
+/// directly instead of hashing every file and converting unused checksums.
+pub fn dep_info_paths<'a>(
+    pkg_root: &'a Path,
+    build_root: &'a Path,
+    ws_root: &'a Path,
+    dep_info: &Path,
+) -> Option<impl Iterator<Item = PathBuf> + 'a> {
+    let info = read_encoded_dep_info(dep_info)?;
+    Some(
+        info.files
+            .into_iter()
+            .map(move |(ty, path, _)| make_absolute_path(ty, pkg_root, build_root, ws_root, path)),
+    )
 }
 
 fn make_absolute_path(
@@ -751,6 +776,83 @@ mod encoded_dep_info {
         };
         let data = depinfo.serialize().unwrap();
         assert_eq!(EncodedDepInfo::parse(&data).unwrap(), depinfo);
+    }
+
+    #[test]
+    fn exported_paths_match_fingerprint_paths() {
+        use DepInfoPathType::*;
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dep-info");
+        let pkg = dir.path().join("pkg");
+        let build = dir.path().join("build");
+        let ws = dir.path();
+        let read =
+            || dep_info_paths(&pkg, &build, ws, &file).map(|iter| iter.collect::<BTreeSet<_>>());
+        assert_eq!(read(), None);
+        let info = EncodedDepInfo {
+            files: vec![
+                (PackageRootRelative, "src/lib.rs".into(), None),
+                (WorkspaceRootRelative, "pkg/src/lib.rs".into(), None),
+                (WorkspaceRootRelative, "with space".into(), None),
+                (BuildRootRelative, PathBuf::new(), None),
+                (
+                    BuildRootRelative,
+                    ws.join("external"),
+                    Some((32, "unused".into())),
+                ),
+            ],
+            env: vec![("BUILD".into(), Some("value".into()))],
+        };
+        std::fs::write(&file, info.serialize().unwrap()).unwrap();
+        let full = parse_dep_info(&pkg, &build, ws, &file).unwrap().unwrap();
+        assert_eq!(full.files.len(), 4);
+        assert_eq!(read().unwrap(), full.files.into_keys().collect());
+        std::fs::write(&file, [1, 2]).unwrap();
+        assert_eq!(read(), None);
+    }
+
+    #[test]
+    fn incomplete_dep_info_is_not_fresh() {
+        let info = EncodedDepInfo {
+            files: vec![(
+                DepInfoPathType::BuildRootRelative,
+                "x".into(),
+                Some((7, "digest".into())),
+            )],
+            env: vec![("K".into(), Some("v".into()))],
+        };
+        let mut bytes = info.serialize().unwrap();
+        assert_eq!(EncodedDepInfo::parse(&bytes), Some(info));
+        for end in 0..bytes.len() {
+            assert!(EncodedDepInfo::parse(&bytes[..end]).is_none());
+        }
+        // The byte after the path must be a valid presence flag.
+        bytes[16] = 2;
+        assert!(EncodedDepInfo::parse(&bytes).is_none());
+        bytes[16] = 1;
+        // Invalid UTF-8 in a present checksum must not turn into "no checksum".
+        let start = bytes.windows(6).position(|part| part == b"digest").unwrap();
+        bytes[start] = 0xff;
+        assert!(EncodedDepInfo::parse(&bytes).is_none());
+    }
+
+    #[test]
+    fn invalid_dep_info_header_and_counts() {
+        let empty = EncodedDepInfo::default().serialize().unwrap();
+        assert_eq!(
+            EncodedDepInfo::parse(&empty),
+            Some(EncodedDepInfo::default())
+        );
+        for offset in [0, 6, 10] {
+            let mut bytes = empty.clone();
+            bytes[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(EncodedDepInfo::parse(&bytes).is_none());
+        }
+        let mut bytes = empty;
+        bytes.push(0);
+        assert!(EncodedDepInfo::parse(&bytes).is_none());
     }
 
     #[test]

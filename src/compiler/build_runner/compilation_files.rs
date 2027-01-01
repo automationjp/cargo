@@ -724,19 +724,19 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
 /// When a metadata hash doesn't exist for the given unit,
 /// this calls itself recursively to compute metadata hashes of all its dependencies.
 /// See [`compute_metadata`] for how a single metadata hash is computed.
-fn metadata_of<'a>(
+fn metadata_of(
     unit: &Unit,
     build_runner: &BuildRunner<'_, '_>,
-    metas: &'a mut HashMap<Unit, Metadata>,
-) -> &'a Metadata {
-    if !metas.contains_key(unit) {
-        let meta = compute_metadata(unit, build_runner, metas);
-        metas.insert(unit.clone(), meta);
-        for dep in build_runner.unit_deps(unit) {
-            metadata_of(&dep.unit, build_runner, metas);
-        }
+    metas: &mut HashMap<Unit, Metadata>,
+) -> Metadata {
+    if let Some(&meta) = metas.get(unit) {
+        return meta;
     }
-    &metas[unit]
+    // compute_metadata visits and caches every dependency before it
+    // combines their hashes, so no second walk is needed here.
+    let meta = compute_metadata(unit, build_runner, metas);
+    metas.insert(unit.clone(), meta);
+    meta
 }
 
 /// Computes the metadata hash for the given [`Unit`].
@@ -746,11 +746,14 @@ fn compute_metadata(
     metas: &mut HashMap<Unit, Metadata>,
 ) -> Metadata {
     let bcx = &build_runner.bcx;
-    let deps_metadata = build_runner
-        .unit_deps(unit)
-        .iter()
-        .map(|dep| *metadata_of(&dep.unit, build_runner, metas))
-        .collect::<Vec<_>>();
+    let deps = build_runner.unit_deps(unit);
+    let mut dep_c_metadata_hashes = Vec::with_capacity(deps.len());
+    let mut dep_unit_id_hashes = Vec::with_capacity(deps.len());
+    for dep in deps {
+        let meta = metadata_of(&dep.unit, build_runner, metas);
+        dep_c_metadata_hashes.push(meta.c_metadata);
+        dep_unit_id_hashes.push(meta.unit_id);
+    }
     let c_extra_filename = use_extra_filename(bcx, unit);
     let pkg_dir = use_pkg_dir(unit);
 
@@ -849,18 +852,13 @@ fn compute_metadata(
     };
     hash_metadata(ws_root, trim_paths, &mut c_metadata_hasher, unit);
     // Mix in the target-metadata of all the dependencies of this target.
-    let mut dep_c_metadata_hashes = deps_metadata
-        .iter()
-        .map(|m| m.c_metadata)
-        .collect::<Vec<_>>();
-    dep_c_metadata_hashes.sort();
+    dep_c_metadata_hashes.sort_unstable();
     dep_c_metadata_hashes.hash(&mut c_metadata_hasher);
 
     let mut unit_id_hasher = shared_hasher.clone();
     hash_metadata(ws_root, false, &mut unit_id_hasher, unit);
     // Mix in the target-metadata of all the dependencies of this target.
-    let mut dep_unit_id_hashes = deps_metadata.iter().map(|m| m.unit_id).collect::<Vec<_>>();
-    dep_unit_id_hashes.sort();
+    dep_unit_id_hashes.sort_unstable();
     dep_unit_id_hashes.hash(&mut unit_id_hasher);
     // Avoid trashing the caches on RUSTFLAGS changing via `unit_id`
     //

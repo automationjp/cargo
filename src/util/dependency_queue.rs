@@ -228,6 +228,25 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
     /// All nodes have been added, calculate some internal metadata and prepare
     /// for `dequeue`.
     pub fn queue_finished(&mut self) {
+        // With no edges, every job is ready and its priority is just
+        // the doubled root cost. Collect in map order so ties follow
+        // the same rule as in the traversal below.
+        if self.edge_count == 0 {
+            self.ready = self
+                .dep_map
+                .keys()
+                .enumerate()
+                .map(|(position, node)| {
+                    let cost = self.costs[self.indices[node]];
+                    Ready {
+                        rank: (cost + cost, NonZeroUsize::new(position + 1).unwrap()),
+                        node: node.clone(),
+                    }
+                })
+                .collect();
+            return;
+        }
+
         // Use dense indices to share one traversal stack and one visit marker
         // per node instead of retaining the transitive closure of every node.
         // Keep one slice per producer in a shared allocation. Reserve for
@@ -315,6 +334,11 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
     /// Returns `true` if there are remaining packages to be built.
     pub fn is_empty(&self) -> bool {
         self.dep_map.is_empty()
+    }
+
+    /// Number of jobs that can be dequeued without another completion.
+    pub(crate) fn ready_len(&self) -> usize {
+        self.ready.len()
     }
 
     /// Returns the number of remaining packages to be built.
@@ -675,6 +699,52 @@ mod test {
         assert_eq!(q.dequeue(), None);
         assert_eq!(q.finish(&0, &"objects"), [&2]);
         assert_eq!(q.dequeue(), Some((2, (), 8)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn independent_jobs_keep_ties_and_can_gain_a_consumer() {
+        let mut q = DependencyQueue::new();
+        q.queue_finished();
+        assert_eq!(q.dequeue(), None);
+        for key in 0..16 {
+            q.queue(key, (), [], 3);
+        }
+        let mut order: Vec<_> = q.dep_map.keys().copied().collect();
+        q.queue_finished();
+        while order.len() > 1 {
+            assert_eq!(q.dequeue(), Some((order.pop().unwrap(), (), 6)));
+        }
+
+        let producer = order[0];
+        q.queue(16, (), [(producer, ())], 7);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((producer, (), 13)));
+        assert_eq!(q.dequeue(), None);
+        assert_eq!(q.finish(&producer, &()), [&16]);
+        assert_eq!(q.dequeue(), Some((16, (), 14)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn ready_count_tracks_only_immediately_available_jobs() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 1);
+        q.queue(1, (), [(0, "metadata")], 1);
+        q.queue(2, (), [(0, "metadata"), (0, "objects")], 1);
+        assert_eq!(q.ready_len(), 0);
+        q.queue_finished();
+        assert_eq!(q.ready_len(), 1);
+        q.dequeue().unwrap();
+        assert_eq!(q.ready_len(), 0);
+        q.finish_untracked(&0, &"metadata");
+        assert_eq!(q.ready_len(), 1);
+        assert_eq!(q.finish(&0, &"objects"), [&2]);
+        assert_eq!(q.ready_len(), 2);
+        q.dequeue().unwrap();
+        assert_eq!(q.ready_len(), 1);
+        q.dequeue().unwrap();
+        assert_eq!(q.ready_len(), 0);
         assert!(q.is_empty());
     }
 

@@ -880,3 +880,24 @@ Caused by:
 "#]])
         .run();
 }
+
+#[cargo_test]
+fn dep_info_includes_inputs_from_both_build_scripts() {
+    let p = basic_empty_project();
+    for (script, input) in [("build1.rs", "first.txt"), ("build2.rs", "second.txt")] {
+        p.change_file(
+            script,
+            &format!(r#"fn main() {{ println!("cargo::rerun-if-changed={input}"); }}"#),
+        );
+        p.change_file(input, "input");
+    }
+    for _ in 0..2 {
+        p.cargo("build")
+            .masquerade_as_nightly_cargo(&["multiple-build-scripts"])
+            .run();
+        let deps = p.read_file(p.bin("foo").with_extension("d"));
+        for input in ["first.txt", "second.txt"] {
+            assert_eq!(deps.matches(input).count(), 1, "{deps}");
+        }
+    }
+}

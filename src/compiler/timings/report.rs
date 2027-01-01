@@ -4,14 +4,12 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use cargo_util::collections::HashMap;
-use cargo_util::collections::HashSet;
 use cargo_util::collections::IndexMap;
 use itertools::Itertools as _;
 
 use super::CompilationSection;
 use super::UnitData;
 use crate::CargoResult;
-use crate::compiler::UnitIndex;
 use crate::util::HumanBytes;
 
 /// Name of an individual compilation section.
@@ -382,50 +380,46 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
         return Vec::new();
     }
 
-    let unit_by_index: HashMap<_, _> = unit_data.iter().map(|u| (u.i, u)).collect();
+    // Use positions in this report as dense slots. The original unit
+    // indices can be sparse when fresh units have been filtered out.
+    let unit_by_index: HashMap<_, _> = unit_data
+        .iter()
+        .enumerate()
+        .map(|(slot, unit)| (unit.i, slot))
+        .collect();
 
-    enum UnblockedBy {
-        Rmeta(UnitIndex),
-        Full(UnitIndex),
-    }
-
-    // unit_id -> unit that unblocks it.
-    let mut unblocked_by: HashMap<_, _> = HashMap::default();
+    // A producer can unblock many units at the same instant. Resolve its
+    // timestamps once, including the fallback when metadata was not timed.
+    let count = unit_data
+        .iter()
+        .map(|u| u.unblocked_rmeta_units.len() + u.unblocked_units.len())
+        .sum();
+    let mut ready_times = HashMap::with_capacity_and_hasher(count, Default::default());
     for unit in unit_data {
-        for id in unit.unblocked_rmeta_units.iter() {
-            assert!(
-                unblocked_by
-                    .insert(*id, UnblockedBy::Rmeta(unit.i))
-                    .is_none()
-            );
+        if unit.unblocked_rmeta_units.is_empty() && unit.unblocked_units.is_empty() {
+            continue;
         }
 
-        for id in unit.unblocked_units.iter() {
-            assert!(
-                unblocked_by
-                    .insert(*id, UnblockedBy::Full(unit.i))
-                    .is_none()
-            );
-        }
-    }
-
-    let ready_time = |unit: &UnitData| -> Option<f64> {
-        let dep = unblocked_by.get(&unit.i)?;
-        match dep {
-            UnblockedBy::Rmeta(id) => {
-                let dep = unit_by_index.get(id)?;
-                let duration = dep.sections.iter().flatten().find_map(|(name, section)| {
+        // Use the same canonical producer as the state tracker for repeated IDs.
+        let producer = &unit_data[unit_by_index[&unit.i]];
+        if !unit.unblocked_rmeta_units.is_empty() {
+            let frontend = producer
+                .sections
+                .iter()
+                .flatten()
+                .find_map(|(name, section)| {
                     matches!(name, SectionName::Frontend).then_some(section.end)
                 });
-
-                Some(dep.start + duration.unwrap_or(dep.duration))
-            }
-            UnblockedBy::Full(id) => {
-                let dep = unit_by_index.get(id)?;
-                Some(dep.start + dep.duration)
+            let ready = producer.start + frontend.unwrap_or(producer.duration);
+            for &id in &unit.unblocked_rmeta_units {
+                assert!(ready_times.insert(id, ready).is_none());
             }
         }
-    };
+        let end = producer.start + producer.duration;
+        for &id in &unit.unblocked_units {
+            assert!(ready_times.insert(id, end).is_none());
+        }
+    }
 
     #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
     enum State {
@@ -434,21 +428,21 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
         End,
     }
 
-    let mut events: Vec<_> = unit_data
-        .iter()
-        .flat_map(|unit| {
-            // Adding rounded numbers may cause ready > start,
-            // so cap with unit.start here to be defensive.
-            let ready = ready_time(unit).unwrap_or(unit.start).min(unit.start);
+    // Only the last state at each timestamp is reported. When a unit
+    // starts as soon as it is ready, Start supersedes Ready at that time.
+    let mut events =
+        Vec::with_capacity(2 * unit_data.len() + ready_times.len().min(unit_data.len()));
+    for unit in unit_data {
+        if let Some(&ready) = ready_times.get(&unit.i)
+            && ready < unit.start
+        {
+            events.push((ready, State::Ready, unit.i));
+        }
+        events.push((unit.start, State::Start, unit.i));
+        events.push((unit.start + unit.duration, State::End, unit.i));
+    }
 
-            [
-                (ready, State::Ready, unit.i),
-                (unit.start, State::Start, unit.i),
-                (unit.start + unit.duration, State::End, unit.i),
-            ]
-        })
-        .collect();
-
+    drop(ready_times);
     events.sort_by(|a, b| {
         a.0.partial_cmp(&b.0)
             .unwrap()
@@ -457,34 +451,32 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
     });
 
     let mut concurrency: Vec<Concurrency> = Vec::new();
-    let mut inactive: HashSet<UnitIndex> = unit_data.iter().map(|unit| unit.i).collect();
-    let mut waiting: HashSet<UnitIndex> = HashSet::default();
-    let mut active: HashSet<UnitIndex> = HashSet::default();
+    let mut states = vec![None; unit_data.len()];
+    let mut inactive = unit_by_index.len();
+    let mut waiting = 0;
+    let mut active = 0;
 
     for (t, state, unit_id) in events {
+        // Each unit contributes to at most one count at a time. Remove
+        // its previous contribution before recording the new state.
+        let slot = unit_by_index[&unit_id];
+        match states[slot].replace(state) {
+            None => inactive -= 1,
+            Some(State::Ready) => waiting -= 1,
+            Some(State::Start) => active -= 1,
+            Some(State::End) => {}
+        }
         match state {
-            State::Ready => {
-                inactive.remove(&unit_id);
-                waiting.insert(unit_id);
-                active.remove(&unit_id);
-            }
-            State::Start => {
-                inactive.remove(&unit_id);
-                waiting.remove(&unit_id);
-                active.insert(unit_id);
-            }
-            State::End => {
-                inactive.remove(&unit_id);
-                waiting.remove(&unit_id);
-                active.remove(&unit_id);
-            }
+            State::Ready => waiting += 1,
+            State::Start => active += 1,
+            State::End => {}
         }
 
         let record = Concurrency {
             t,
-            active: active.len(),
-            waiting: waiting.len(),
-            inactive: inactive.len(),
+            active,
+            waiting,
+            inactive,
         };
 
         if let Some(last) = concurrency.last_mut()
@@ -514,57 +506,45 @@ pub fn aggregate_sections(
     end: f64,
     rmeta_time: Option<f64>,
 ) -> Option<Vec<(SectionName, SectionData)>> {
-    if !sections.is_empty() {
-        // We have some detailed compilation section timings, so we postprocess them
-        // Since it is possible that we do not have an end timestamp for a given compilation
-        // section, we need to iterate them and if an end is missing, we assign the end of
-        // the section to the start of the following section.
-        let mut sections = sections.into_iter().fold(
-            // The frontend section is currently implicit in rustc.
-            // It is assumed to start at compilation start and end when codegen starts,
-            // So we hard-code it here.
-            vec![(
-                SectionName::Frontend,
+    if let Some((_, last)) = sections.last() {
+        // Only the final named section keeps its recorded end. A gap
+        // after it is drawn as a separate "Other" section.
+        let last_end = round_to_centisecond(last.end.unwrap_or(end));
+        let has_tail = last_end < end;
+        let mut result = Vec::with_capacity(1 + sections.len() + usize::from(has_tail));
+
+        // The implicit frontend and every intermediate section end at
+        // the next start. Keep this boundary unrounded as in the report.
+        let mut current = SectionName::Frontend;
+        let mut start = 0.0;
+        for (name, section) in sections {
+            result.push((
+                current,
                 SectionData {
-                    start: 0.0,
-                    end: round_to_centisecond(end),
+                    start,
+                    end: section.start,
                 },
-            )],
-            |mut sections, (name, section)| {
-                let previous = sections.last_mut().unwrap();
-                // Setting the end of previous to the start of the current.
-                previous.1.end = section.start;
-
-                sections.push((
-                    SectionName::Named(name),
-                    SectionData {
-                        start: round_to_centisecond(section.start),
-                        end: round_to_centisecond(section.end.unwrap_or(end)),
-                    },
-                ));
-
-                sections
+            ));
+            current = SectionName::Named(name);
+            start = round_to_centisecond(section.start);
+        }
+        result.push((
+            current,
+            SectionData {
+                start,
+                end: last_end,
             },
-        );
-
-        // We draw the sections in the pipeline graph in a way where the frontend
-        // section has the "default" build color, and then additional sections
-        // (codegen, link) are overlaid on top with a different color.
-        // However, there might be some time after the final (usually link) section,
-        // which definitely shouldn't be classified as "Frontend". We thus try to
-        // detect this situation and add a final "Other" section.
-        if let Some((_, section)) = sections.last()
-            && section.end < end
-        {
-            sections.push((
+        ));
+        if has_tail {
+            result.push((
                 SectionName::Other,
                 SectionData {
-                    start: round_to_centisecond(section.end),
+                    start: round_to_centisecond(last_end),
                     end: round_to_centisecond(end),
                 },
             ));
         }
-        Some(sections)
+        Some(result)
     } else if let Some(rmeta) = rmeta_time {
         // We only know when the rmeta time was generated
         Some(vec![
@@ -835,3 +815,102 @@ static HTML_CANVAS: &str = r#"
 <div id="pipeline-container" class="canvas-container"></div>
 <div id="timing-container" class="canvas-container"></div>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::UnitIndex;
+
+    fn unit(id: u64, start: f64, duration: f64) -> UnitData {
+        UnitData {
+            i: UnitIndex(id),
+            name: String::new(),
+            version: String::new(),
+            mode: String::new(),
+            target: String::new(),
+            features: Vec::new(),
+            start,
+            duration,
+            peak_memory: None,
+            unblocked_units: Vec::new(),
+            unblocked_rmeta_units: Vec::new(),
+            sections: None,
+        }
+    }
+
+    #[test]
+    fn section_boundaries_keep_the_next_start_and_the_rounded_tail() {
+        let sections = [("codegen", 0.123, Some(0.6)), ("link", 0.789, Some(1.234))]
+            .into_iter()
+            .map(|(name, start, end)| (name.to_owned(), CompilationSection { start, end }))
+            .collect();
+        let result = aggregate_sections(sections, 1.5, None).unwrap();
+        assert_eq!(result.len(), 4);
+        assert!(matches!(result[0].0, SectionName::Frontend));
+        assert!(matches!(&result[1].0, SectionName::Named(s) if s == "codegen"));
+        assert!(matches!(&result[2].0, SectionName::Named(s) if s == "link"));
+        assert!(matches!(result[3].0, SectionName::Other));
+        let times: Vec<_> = result.iter().map(|(_, s)| (s.start, s.end)).collect();
+        assert_eq!(
+            times,
+            [(0.0, 0.123), (0.12, 0.789), (0.79, 1.23), (1.23, 1.5)]
+        );
+    }
+
+    #[test]
+    fn sparse_units_count_metadata_waits_and_simultaneous_events() {
+        let mut producer = unit(91, 0.0, 4.0);
+        let check = unit(u64::MAX, 5.0, 0.0);
+        let link = unit(7, 3.0, 2.0);
+        producer.unblocked_rmeta_units.push(check.i);
+        producer.unblocked_units.push(link.i);
+        producer.sections = Some(vec![(
+            SectionName::Frontend,
+            SectionData {
+                start: 0.0,
+                end: 2.0,
+            },
+        )]);
+
+        let samples: Vec<_> = compute_concurrency(&[check, producer, link])
+            .into_iter()
+            .map(|c| (c.t, c.active, c.waiting, c.inactive))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                (0.0, 1, 0, 2),
+                (2.0, 1, 1, 1),
+                (3.0, 2, 1, 0),
+                (4.0, 1, 1, 0),
+                (5.0, 0, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn metadata_fanout_uses_the_end_when_no_frontend_was_timed() {
+        let mut producer = unit(41, 1.0, 3.0);
+        producer.unblocked_rmeta_units = vec![UnitIndex(1), UnitIndex(8)];
+        producer.unblocked_units = vec![UnitIndex(9)];
+        let samples: Vec<_> = compute_concurrency(&[
+            producer,
+            unit(1, 5.0, 2.0),
+            unit(8, 6.0, 1.0),
+            unit(9, 4.0, 1.0),
+        ])
+        .into_iter()
+        .map(|c| (c.t, c.active, c.waiting, c.inactive))
+        .collect();
+        assert_eq!(
+            samples,
+            [
+                (1.0, 1, 0, 3),
+                (4.0, 1, 2, 0),
+                (5.0, 1, 1, 0),
+                (6.0, 2, 0, 0),
+                (7.0, 0, 0, 0),
+            ]
+        );
+    }
+}

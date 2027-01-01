@@ -1007,6 +1007,44 @@ fn doc_release() {
 }
 
 #[cargo_test]
+fn doc_dependencies_use_check_metadata() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "root"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                alpha = { path = "alpha" }
+                beta = { path = "beta" }
+            "#,
+        )
+        .file("src/lib.rs", "pub use alpha::A; pub use beta::B;")
+        .file("alpha/Cargo.toml", &basic_manifest("alpha", "0.0.1"))
+        .file("alpha/src/lib.rs", "pub struct A;")
+        .file("beta/Cargo.toml", &basic_manifest("beta", "0.0.1"))
+        .file("beta/src/lib.rs", "pub struct B;")
+        .build();
+    let output = String::from_utf8(p.cargo("doc -v").run().stderr).unwrap();
+    for name in ["alpha", "beta"] {
+        let needle = format!("--crate-name {name} ");
+        let metadata: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains(&needle))
+            .filter_map(|line| {
+                line.split_whitespace()
+                    .find_map(|arg| arg.trim_end_matches('`').strip_prefix("metadata="))
+            })
+            .collect();
+        assert_eq!(metadata.len(), 2, "{output}");
+        assert_eq!(metadata[0], metadata[1], "{output}");
+    }
+}
+
+#[cargo_test]
 fn doc_multiple_deps() {
     let p = project()
         .file(
