@@ -520,7 +520,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     }
 
     /// Direct dependencies for the given unit.
-    pub fn unit_deps(&self, unit: &Unit) -> &[UnitDep] {
+    ///
+    /// The immutable build context owns the graph. Borrow it for its
+    /// lifetime so traversals can update the runner without copying edges.
+    pub fn unit_deps(&self, unit: &Unit) -> &'a [UnitDep] {
         &self.bcx.unit_graph[unit]
     }
 
