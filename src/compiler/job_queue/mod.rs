@@ -417,7 +417,7 @@ impl<'gctx> JobQueue<'gctx> {
         job: Job,
     ) -> CargoResult<()> {
         let dependencies = build_runner.unit_deps(unit);
-        let queue_deps = dependencies
+        let direct = dependencies
             .iter()
             .filter(|dep| {
                 // Binaries aren't actually needed to *compile* tests, just to run
@@ -427,18 +427,7 @@ impl<'gctx> JobQueue<'gctx> {
                     || dep.unit.artifact.is_true()
                     || dep.unit.mode.is_doc_scrape()
             })
-            .map(|dep| {
-                // Handle the case here where our `unit -> dep` dependency may
-                // only require the metadata, not the full compilation to
-                // finish. Use the tables in `build_runner` to figure out what
-                // kind of artifact is associated with this dependency.
-                let artifact = if build_runner.only_requires_rmeta(unit, &dep.unit) {
-                    Artifact::Metadata
-                } else {
-                    Artifact::All
-                };
-                (&dep.unit, artifact)
-            });
+            .map(|dep| &dep.unit);
 
         // For now we use a fixed placeholder value for the cost of each unit, but
         // in the future this could be used to allow users to provide hints about
@@ -446,14 +435,10 @@ impl<'gctx> JobQueue<'gctx> {
         // a smarter way using timing data from a previous compilation.
         let cost = 100;
 
-        // Keep references while expanding the graph. Only the final queue
-        // needs to own a clone of each dependency.
-        let owned = |(unit, artifact): (&Unit, Artifact)| (unit.clone(), artifact);
-
         // This is somewhat tricky, but we may need to synthesize some
         // dependencies for this target if it requires full upstream
         // compilations to have completed. Because of pipelining, some
-        // dependency edges may be `Metadata` due to the above clause (as
+        // dependency edges may be `Metadata` for library builds (as
         // opposed to everything being `All`). For example consider:
         //
         //    a (binary)
@@ -471,30 +456,45 @@ impl<'gctx> JobQueue<'gctx> {
         // the target as well. This should ensure that edges changed to
         // `Metadata` propagate upwards `All` dependencies to anything that
         // transitively contains the `Metadata` edge.
-        if unit.requires_upstream_objects() {
-            let mut queue_deps = queue_deps.collect::<HashMap<_, _>>();
-            for dep in dependencies {
-                depend_on_deps_of_deps(build_runner, &mut queue_deps, &dep.unit);
+        let mut indirect = dependencies
+            .iter()
+            .flat_map(|dep| build_runner.unit_deps(&dep.unit))
+            .peekable();
+        if unit.requires_upstream_objects() && indirect.peek().is_some() {
+            // only_requires_rmeta is always false for a parent requiring
+            // objects, so every reachable unit needs exactly one All edge.
+            let mut expanded =
+                HashSet::with_capacity_and_hasher(dependencies.len(), Default::default());
+            expanded.extend(direct);
+            for dep in indirect {
+                add_upstream(build_runner, &mut expanded, &dep.unit);
             }
-            self.queue
-                .queue(unit.clone(), job, queue_deps.into_iter().map(owned), cost);
+            let edges = expanded.into_iter().map(|dep| (dep.clone(), Artifact::All));
+            self.queue.queue(unit.clone(), job, edges, cost);
 
-            fn depend_on_deps_of_deps<'a>(
+            fn add_upstream<'a>(
                 build_runner: &'a BuildRunner<'_, '_>,
-                deps: &mut HashMap<&'a Unit, Artifact>,
-                unit: &Unit,
+                deps: &mut HashSet<&'a Unit>,
+                unit: &'a Unit,
             ) {
-                for dep in build_runner.unit_deps(unit) {
-                    if deps.insert(&dep.unit, Artifact::All).is_none() {
-                        depend_on_deps_of_deps(build_runner, deps, &dep.unit);
+                if deps.insert(unit) {
+                    for dep in build_runner.unit_deps(unit) {
+                        add_upstream(build_runner, deps, &dep.unit);
                     }
                 }
             }
         } else {
-            // The artifact depends only on the two units. Repeated direct
-            // edges are identical and DependencyQueue deduplicates them.
-            self.queue
-                .queue(unit.clone(), job, queue_deps.map(owned), cost);
+            // No indirect edges to promote. DependencyQueue deduplicates
+            // repeated direct edges, so no temporary set is needed.
+            let edges = direct.map(|dep| {
+                let artifact = if build_runner.only_requires_rmeta(unit, dep) {
+                    Artifact::Metadata
+                } else {
+                    Artifact::All
+                };
+                (dep.clone(), artifact)
+            });
+            self.queue.queue(unit.clone(), job, edges, cost);
         }
 
         *self.counts.entry(unit.pkg.package_id()).or_insert(0) += 1;
