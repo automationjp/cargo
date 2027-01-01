@@ -79,4 +79,57 @@ impl<T> Queue<T> {
         self.bounded_cv.notify_all();
         result
     }
+
+    /// Move queued items into the consumer's empty buffer. The next
+    /// batch can reuse its allocation without moving items under the lock.
+    pub(crate) fn take_batch(&self, batch: &mut VecDeque<T>) {
+        assert!(batch.is_empty());
+        let mut state = self.state.lock().unwrap();
+        if state.items.is_empty() {
+            return;
+        }
+        std::mem::swap(&mut state.items, batch);
+        drop(state);
+        self.bounded_cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Queue, VecDeque};
+
+    #[test]
+    fn batches_keep_fifo_order_and_can_be_reused() {
+        let queue = Queue::new(3);
+        let mut batch = VecDeque::new();
+        queue.take_batch(&mut batch);
+        assert!(batch.is_empty());
+        queue.push_bounded(1);
+        queue.push(2);
+        queue.push_bounded(3);
+        assert_eq!(queue.pop(Duration::from_secs(1)), Some(1));
+        queue.push_bounded(4);
+        queue.take_batch(&mut batch);
+        queue.push_bounded(5);
+        assert_eq!(batch.drain(..).collect::<Vec<_>>(), [2, 3, 4]);
+        queue.take_batch(&mut batch);
+        assert_eq!(batch.pop_front(), Some(5));
+        queue.push(6);
+        assert_eq!(queue.try_pop_all(), [6]);
+    }
+
+    #[test]
+    fn bounded_producer_can_continue_after_batch_transfer() {
+        let queue = Queue::new(1);
+        queue.push_bounded(1);
+        let mut batch = VecDeque::new();
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| queue.push_bounded(2));
+            queue.take_batch(&mut batch);
+            assert_eq!(batch.pop_front(), Some(1));
+            producer.join().unwrap();
+            queue.take_batch(&mut batch);
+            assert_eq!(batch.pop_front(), Some(2));
+        });
+    }
 }

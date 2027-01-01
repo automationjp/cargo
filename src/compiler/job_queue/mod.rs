@@ -114,7 +114,7 @@ mod job;
 mod job_state;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -803,28 +803,27 @@ impl<'gctx> DrainState<'gctx> {
     }
 
     // This will also tick the progress bar as appropriate
-    fn wait_for_events(&mut self) -> Vec<Message> {
+    fn wait_for_events(&mut self, events: &mut VecDeque<Message>) {
         // Drain all events at once to avoid displaying the progress bar
         // unnecessarily. If there's no events we actually block waiting for
         // an event, but we keep a "heartbeat" going to allow `record_cpu`
         // to run above to calculate CPU usage over time. To do this we
         // listen for a message with a timeout, and on timeout we run the
         // previous parts of the loop again.
-        let mut events = self.messages.try_pop_all();
+        self.messages.take_batch(events);
         if events.is_empty() {
             loop {
                 self.tick_progress();
                 self.tokens.truncate(self.active.len() - 1);
                 match self.messages.pop(Duration::from_millis(500)) {
                     Some(message) => {
-                        events.push(message);
+                        events.push_back(message);
                         break;
                     }
                     None => continue,
                 }
             }
         }
-        events
     }
 
     /// This is the "main" loop, where Cargo does all work to run the
@@ -853,6 +852,7 @@ impl<'gctx> DrainState<'gctx> {
         // and then immediately return (or keep going, if requested by the build
         // config).
         let mut errors = ErrorsDuringDrain { count: 0 };
+        let mut events = VecDeque::new();
         // CAUTION! Do not use `?` or break out of the loop early. Every error
         // must be handled in such a way that the loop is still allowed to
         // drain event messages.
@@ -874,7 +874,8 @@ impl<'gctx> DrainState<'gctx> {
             // jobserver interface is architected we may acquire a token that we
             // don't actually use, and if this happens just relinquish it back
             // to the jobserver itself.
-            for event in self.wait_for_events() {
+            self.wait_for_events(&mut events);
+            for event in events.drain(..) {
                 if let Err(event_err) = self.handle_event(build_runner, event) {
                     self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, event_err);
                 }
