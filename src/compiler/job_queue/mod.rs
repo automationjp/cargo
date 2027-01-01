@@ -994,43 +994,46 @@ impl<'gctx> DrainState<'gctx> {
         // information.
         self.timings.record_cpu();
 
-        let active_names = self
-            .active
-            .values()
-            .map(|u| self.name_for_progress(u))
-            .collect::<Vec<_>>();
-        let _ = self.progress.tick_now(
-            self.finished,
-            self.total_units,
-            &format!(": {}", active_names.join(", ")),
-        );
+        if !self.progress.is_enabled() {
+            return;
+        }
+        let mut message = String::from(": ");
+        for (i, unit) in self.active.values().enumerate() {
+            if i > 0 {
+                message.push_str(", ");
+            }
+            let (name, suffix) = Self::name_for_progress(unit);
+            message.push_str(name);
+            message.push_str(suffix);
+        }
+        let _ = self
+            .progress
+            .tick_now(self.finished, self.total_units, &message);
     }
 
-    fn name_for_progress(&self, unit: &Unit) -> String {
-        let pkg_name = unit.pkg.name();
+    fn name_for_progress(unit: &Unit) -> (&str, &'static str) {
+        let pkg_name = unit.pkg.name().as_str();
         let target_name = unit.target.name();
         match unit.mode {
-            CompileMode::Doc { .. } => format!("{}(doc)", pkg_name),
-            CompileMode::RunCustomBuild => format!("{}(build)", pkg_name),
+            CompileMode::Doc { .. } => (pkg_name, "(doc)"),
+            CompileMode::RunCustomBuild => (pkg_name, "(build)"),
             CompileMode::Test | CompileMode::Check { test: true } => match unit.target.kind() {
-                TargetKind::Lib(_) => format!("{}(test)", target_name),
+                TargetKind::Lib(_) => (target_name, "(test)"),
                 TargetKind::CustomBuild => panic!("cannot test build script"),
-                TargetKind::Bin => format!("{}(bin test)", target_name),
-                TargetKind::Test => format!("{}(test)", target_name),
-                TargetKind::Bench => format!("{}(bench)", target_name),
+                TargetKind::Bin => (target_name, "(bin test)"),
+                TargetKind::Test => (target_name, "(test)"),
+                TargetKind::Bench => (target_name, "(bench)"),
                 TargetKind::ExampleBin | TargetKind::ExampleLib(_) => {
-                    format!("{}(example test)", target_name)
+                    (target_name, "(example test)")
                 }
             },
             _ => match unit.target.kind() {
-                TargetKind::Lib(_) => pkg_name.to_string(),
-                TargetKind::CustomBuild => format!("{}(build.rs)", pkg_name),
-                TargetKind::Bin => format!("{}(bin)", target_name),
-                TargetKind::Test => format!("{}(test)", target_name),
-                TargetKind::Bench => format!("{}(bench)", target_name),
-                TargetKind::ExampleBin | TargetKind::ExampleLib(_) => {
-                    format!("{}(example)", target_name)
-                }
+                TargetKind::Lib(_) => (pkg_name, ""),
+                TargetKind::CustomBuild => (pkg_name, "(build.rs)"),
+                TargetKind::Bin => (target_name, "(bin)"),
+                TargetKind::Test => (target_name, "(test)"),
+                TargetKind::Bench => (target_name, "(bench)"),
+                TargetKind::ExampleBin | TargetKind::ExampleLib(_) => (target_name, "(example)"),
             },
         }
     }
