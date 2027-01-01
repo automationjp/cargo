@@ -140,6 +140,9 @@ pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
     /// relationship, so consumers only need a count of outstanding outputs.
     reverse_dep_map: HashMap<N, Outputs<N, E>>,
 
+    /// Distinct (producer, output, consumer) edges held in `reverse_dep_map`.
+    edge_count: usize,
+
     /// Scheduling keys for nodes still waiting for their final dependency,
     /// addressed by the same stable indices as `costs`.
     waiting: Vec<Option<(usize, usize)>>,
@@ -166,6 +169,7 @@ impl<N: Hash + Eq, E: Hash + Eq, V> DependencyQueue<N, E, V> {
         DependencyQueue {
             dep_map: HashMap::default(),
             reverse_dep_map: HashMap::default(),
+            edge_count: 0,
             waiting: Vec::new(),
             ready: BinaryHeap::new(),
             indices: HashMap::default(),
@@ -206,6 +210,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
                 remaining += 1;
             }
         }
+        self.edge_count += remaining;
         self.dep_map.insert(key.clone(), (remaining, value));
         let index = *self.indices.entry(key).or_insert(self.costs.len());
         if index == self.costs.len() {
@@ -220,10 +225,11 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
     pub fn queue_finished(&mut self) {
         // Use dense indices to share one traversal stack and one visit marker
         // per node instead of retaining the transitive closure of every node.
-        // Keep one slice per producer in a shared allocation. Every producer
-        // in the reverse map has at least one consumer.
+        // Keep one slice per producer in a shared allocation. Reserve for
+        // every distinct edge, including producers with multiple outputs.
+        // This is an upper bound if some producers were never queued.
         let mut ranges = vec![0..0; self.costs.len()];
-        let mut dependents = Vec::with_capacity(self.reverse_dep_map.len());
+        let mut dependents = Vec::with_capacity(self.edge_count);
         for (key, edges) in &self.reverse_dep_map {
             if let Some(&index) = self.indices.get(key) {
                 let start = dependents.len();
@@ -588,6 +594,23 @@ mod test {
         assert_eq!(q.dequeue(), Some((1, "retry", 10)));
         assert_eq!(q.dequeue(), Some((2, "new", 6)));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn graph_capacity_counts_distinct_edges_even_after_completion() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 1);
+        q.queue(1, (), [(0, 0), (0, 0), (0, 1)], 1);
+        q.queue(2, (), [(0, 1)], 1);
+        assert_eq!(q.edge_count, 3);
+        assert!(q.finish(&0, &0).is_empty());
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((0, (), 4)));
+        q.queue(0, (), [], 2);
+        q.queue_finished();
+        assert_eq!(q.edge_count, 3);
+        assert_eq!(q.dequeue(), Some((0, (), 6)));
+        assert_eq!(q.finish(&0, &1).len(), 2);
     }
 
     #[test]
