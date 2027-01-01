@@ -486,11 +486,7 @@ pub fn parse_dep_info(
     ws_root: &Path,
     dep_info: &Path,
 ) -> CargoResult<Option<RustcDepInfo>> {
-    let Ok(data) = paths::read_bytes(dep_info) else {
-        return Ok(None);
-    };
-    let Some(info) = EncodedDepInfo::parse(&data) else {
-        tracing::warn!("failed to parse cargo's dep-info at {:?}", dep_info);
+    let Some(info) = read_encoded_dep_info(dep_info) else {
         return Ok(None);
     };
     let mut ret = RustcDepInfo::default();
@@ -505,6 +501,31 @@ pub fn parse_dep_info(
             )
         }));
     Ok(Some(ret))
+}
+
+fn read_encoded_dep_info(dep_info: &Path) -> Option<EncodedDepInfo> {
+    let data = paths::read_bytes(dep_info).ok()?;
+    let info = EncodedDepInfo::parse(&data);
+    if info.is_none() {
+        tracing::warn!("failed to parse cargo's dep-info at {:?}", dep_info);
+    }
+    info
+}
+
+/// External dep-info already deduplicates paths in a sorted set. Feed it
+/// directly instead of hashing every file and converting unused checksums.
+pub fn dep_info_paths<'a>(
+    pkg_root: &'a Path,
+    build_root: &'a Path,
+    ws_root: &'a Path,
+    dep_info: &Path,
+) -> Option<impl Iterator<Item = PathBuf> + 'a> {
+    let info = read_encoded_dep_info(dep_info)?;
+    Some(
+        info.files
+            .into_iter()
+            .map(move |(ty, path, _)| make_absolute_path(ty, pkg_root, build_root, ws_root, path)),
+    )
 }
 
 fn make_absolute_path(
@@ -751,6 +772,41 @@ mod encoded_dep_info {
         };
         let data = depinfo.serialize().unwrap();
         assert_eq!(EncodedDepInfo::parse(&data).unwrap(), depinfo);
+    }
+
+    #[test]
+    fn exported_paths_match_fingerprint_paths() {
+        use DepInfoPathType::*;
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dep-info");
+        let pkg = dir.path().join("pkg");
+        let build = dir.path().join("build");
+        let ws = dir.path();
+        let read =
+            || dep_info_paths(&pkg, &build, ws, &file).map(|iter| iter.collect::<BTreeSet<_>>());
+        assert_eq!(read(), None);
+        let info = EncodedDepInfo {
+            files: vec![
+                (PackageRootRelative, "src/lib.rs".into(), None),
+                (WorkspaceRootRelative, "pkg/src/lib.rs".into(), None),
+                (WorkspaceRootRelative, "with space".into(), None),
+                (BuildRootRelative, PathBuf::new(), None),
+                (
+                    BuildRootRelative,
+                    ws.join("external"),
+                    Some((32, "unused".into())),
+                ),
+            ],
+            env: vec![("BUILD".into(), Some("value".into()))],
+        };
+        std::fs::write(&file, info.serialize().unwrap()).unwrap();
+        let full = parse_dep_info(&pkg, &build, ws, &file).unwrap().unwrap();
+        assert_eq!(full.files.len(), 4);
+        assert_eq!(read().unwrap(), full.files.into_keys().collect());
+        std::fs::write(&file, [1, 2]).unwrap();
+        assert_eq!(read(), None);
     }
 
     #[test]
