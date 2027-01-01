@@ -140,8 +140,9 @@ pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
     /// relationship, so consumers only need a count of outstanding outputs.
     reverse_dep_map: HashMap<N, Outputs<N, E>>,
 
-    /// Scheduling keys for nodes still waiting for their final dependency.
-    waiting: HashMap<N, (usize, usize)>,
+    /// Scheduling keys for nodes still waiting for their final dependency,
+    /// addressed by the same stable indices as `costs`.
+    waiting: Vec<Option<(usize, usize)>>,
 
     /// Ready nodes ordered by priority and then by their position in `dep_map`.
     ready: BinaryHeap<Ready<N>>,
@@ -165,7 +166,7 @@ impl<N: Hash + Eq, E: Hash + Eq, V> DependencyQueue<N, E, V> {
         DependencyQueue {
             dep_map: HashMap::default(),
             reverse_dep_map: HashMap::default(),
-            waiting: HashMap::default(),
+            waiting: Vec::new(),
             ready: BinaryHeap::new(),
             indices: HashMap::default(),
             costs: Vec::new(),
@@ -258,12 +259,17 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
                     }
                 }
             }
-            let key = node.clone();
             let rank = (priority, position);
             if *remaining == 0 {
-                ready.push(Ready { rank, node: key });
+                ready.push(Ready {
+                    rank,
+                    node: node.clone(),
+                });
             } else {
-                self.waiting.insert(key, rank);
+                if self.waiting.is_empty() {
+                    self.waiting.resize(self.costs.len(), None);
+                }
+                self.waiting[root] = Some(rank);
             }
         }
         // Heapify the initial jobs in linear time. Later completions arrive
@@ -320,8 +326,15 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
             if *remaining == 0 {
                 // Before queue_finished there is no rank yet. That pass will
                 // enqueue all nodes that are already ready.
-                if let Some((key, rank)) = self.waiting.remove_entry(dep) {
-                    self.ready.push(Ready { rank, node: key });
+                if let Some(rank) = self
+                    .waiting
+                    .get_mut(self.indices[dep])
+                    .and_then(Option::take)
+                {
+                    self.ready.push(Ready {
+                        rank,
+                        node: dep.clone(),
+                    });
                 }
                 result.push(dep);
             }
@@ -553,6 +566,27 @@ mod test {
         assert_eq!(ready, [&1, &2]);
         assert_eq!(q.dequeue(), Some((2, (), 4)));
         assert_eq!(q.dequeue(), Some((1, (), 2)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_new_job_after_ranking_has_no_stale_rank() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, "first", [], 4);
+        q.queue(1, "second", [(0, ())], 2);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((0, "first", 10)));
+        assert_eq!(q.finish(&0, &()), [&1]);
+        assert_eq!(q.dequeue(), Some((1, "second", 4)));
+
+        q.queue(1, "retry", [(3, ())], 5);
+        q.queue(2, "new", [(4, ())], 3);
+        assert_eq!(q.finish(&3, &()), [&1]);
+        assert_eq!(q.finish(&4, &()), [&2]);
+        assert_eq!(q.dequeue(), None);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((1, "retry", 10)));
+        assert_eq!(q.dequeue(), Some((2, "new", 6)));
         assert!(q.is_empty());
     }
 
