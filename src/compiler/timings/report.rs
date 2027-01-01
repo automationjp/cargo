@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use cargo_util::collections::HashMap;
-use cargo_util::collections::HashSet;
 use cargo_util::collections::IndexMap;
 use itertools::Itertools as _;
 
@@ -382,7 +381,13 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
         return Vec::new();
     }
 
-    let unit_by_index: HashMap<_, _> = unit_data.iter().map(|u| (u.i, u)).collect();
+    // Use positions in this report as dense slots. The original unit
+    // indices can be sparse when fresh units have been filtered out.
+    let unit_by_index: HashMap<_, _> = unit_data
+        .iter()
+        .enumerate()
+        .map(|(slot, unit)| (unit.i, slot))
+        .collect();
 
     enum UnblockedBy {
         Rmeta(UnitIndex),
@@ -413,7 +418,7 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
         let dep = unblocked_by.get(&unit.i)?;
         match dep {
             UnblockedBy::Rmeta(id) => {
-                let dep = unit_by_index.get(id)?;
+                let dep = &unit_data[*unit_by_index.get(id)?];
                 let duration = dep.sections.iter().flatten().find_map(|(name, section)| {
                     matches!(name, SectionName::Frontend).then_some(section.end)
                 });
@@ -421,7 +426,7 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
                 Some(dep.start + duration.unwrap_or(dep.duration))
             }
             UnblockedBy::Full(id) => {
-                let dep = unit_by_index.get(id)?;
+                let dep = &unit_data[*unit_by_index.get(id)?];
                 Some(dep.start + dep.duration)
             }
         }
@@ -449,6 +454,7 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
         })
         .collect();
 
+    drop(unblocked_by);
     events.sort_by(|a, b| {
         a.0.partial_cmp(&b.0)
             .unwrap()
@@ -457,34 +463,32 @@ pub fn compute_concurrency(unit_data: &[UnitData]) -> Vec<Concurrency> {
     });
 
     let mut concurrency: Vec<Concurrency> = Vec::new();
-    let mut inactive: HashSet<UnitIndex> = unit_data.iter().map(|unit| unit.i).collect();
-    let mut waiting: HashSet<UnitIndex> = HashSet::default();
-    let mut active: HashSet<UnitIndex> = HashSet::default();
+    let mut states = vec![None; unit_data.len()];
+    let mut inactive = unit_by_index.len();
+    let mut waiting = 0;
+    let mut active = 0;
 
     for (t, state, unit_id) in events {
+        // Each unit contributes to at most one count at a time. Remove
+        // its previous contribution before recording the new state.
+        let slot = unit_by_index[&unit_id];
+        match states[slot].replace(state) {
+            None => inactive -= 1,
+            Some(State::Ready) => waiting -= 1,
+            Some(State::Start) => active -= 1,
+            Some(State::End) => {}
+        }
         match state {
-            State::Ready => {
-                inactive.remove(&unit_id);
-                waiting.insert(unit_id);
-                active.remove(&unit_id);
-            }
-            State::Start => {
-                inactive.remove(&unit_id);
-                waiting.remove(&unit_id);
-                active.insert(unit_id);
-            }
-            State::End => {
-                inactive.remove(&unit_id);
-                waiting.remove(&unit_id);
-                active.remove(&unit_id);
-            }
+            State::Ready => waiting += 1,
+            State::Start => active += 1,
+            State::End => {}
         }
 
         let record = Concurrency {
             t,
-            active: active.len(),
-            waiting: waiting.len(),
-            inactive: inactive.len(),
+            active,
+            waiting,
+            inactive,
         };
 
         if let Some(last) = concurrency.last_mut()
@@ -835,3 +839,56 @@ static HTML_CANVAS: &str = r#"
 <div id="pipeline-container" class="canvas-container"></div>
 <div id="timing-container" class="canvas-container"></div>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(id: u64, start: f64, duration: f64) -> UnitData {
+        UnitData {
+            i: UnitIndex(id),
+            name: String::new(),
+            version: String::new(),
+            mode: String::new(),
+            target: String::new(),
+            features: Vec::new(),
+            start,
+            duration,
+            peak_memory: None,
+            unblocked_units: Vec::new(),
+            unblocked_rmeta_units: Vec::new(),
+            sections: None,
+        }
+    }
+
+    #[test]
+    fn sparse_units_count_metadata_waits_and_simultaneous_events() {
+        let mut producer = unit(91, 0.0, 4.0);
+        let check = unit(u64::MAX, 5.0, 0.0);
+        let link = unit(7, 3.0, 2.0);
+        producer.unblocked_rmeta_units.push(check.i);
+        producer.unblocked_units.push(link.i);
+        producer.sections = Some(vec![(
+            SectionName::Frontend,
+            SectionData {
+                start: 0.0,
+                end: 2.0,
+            },
+        )]);
+
+        let samples: Vec<_> = compute_concurrency(&[check, producer, link])
+            .into_iter()
+            .map(|c| (c.t, c.active, c.waiting, c.inactive))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                (0.0, 1, 0, 2),
+                (2.0, 1, 1, 1),
+                (3.0, 2, 1, 0),
+                (4.0, 1, 1, 0),
+                (5.0, 0, 0, 0),
+            ]
+        );
+    }
+}
