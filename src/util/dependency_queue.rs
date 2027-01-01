@@ -117,15 +117,20 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
     pub fn queue_finished(&mut self) {
         // Use dense indices to share one traversal stack and one visit marker
         // per node instead of retaining the transitive closure of every node.
-        let mut dependents = vec![Vec::new(); self.costs.len()];
+        // Keep one slice per producer in a shared allocation. Every producer
+        // in the reverse map has at least one consumer.
+        let mut ranges = vec![0..0; self.costs.len()];
+        let mut dependents = Vec::with_capacity(self.reverse_dep_map.len());
         for (key, edges) in &self.reverse_dep_map {
             if let Some(&index) = self.indices.get(key) {
-                dependents[index].extend(
+                let start = dependents.len();
+                dependents.extend(
                     edges
                         .values()
                         .flat_map(|deps| &deps.nodes)
                         .map(|dep| self.indices[dep]),
                 );
+                ranges[index] = start..dependents.len();
             }
         }
         let mut visited = vec![usize::MAX; self.costs.len()];
@@ -143,7 +148,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash, V> DependencyQueue<N, E, V> {
             stack.push(root);
             while let Some(index) = stack.pop() {
                 priority += self.costs[index];
-                for &next in &dependents[index] {
+                for &next in &dependents[ranges[index].clone()] {
                     assert!(next != root, "cycle in DependencyQueue");
                     if visited[next] != root {
                         visited[next] = root;
@@ -352,6 +357,29 @@ mod test {
         assert_eq!(q.dequeue(), Some((1, "retry", 14)));
         assert_eq!(q.finish(&1, &()), [&2]);
         assert_eq!(q.dequeue(), Some((2, "consumer", 8)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn disjoint_producers_do_not_share_dependents() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 2);
+        q.queue(1, (), [], 3);
+        for node in 2..=33 {
+            q.queue(node, (), [(0, "metadata"), (0, "objects")], 1);
+        }
+        q.queue(34, (), [(1, "objects")], 5);
+        q.queue_finished();
+
+        assert_eq!(q.dequeue(), Some((0, (), 36)));
+        assert_eq!(q.dequeue(), Some((1, (), 11)));
+        assert!(q.finish(&0, &"metadata").is_empty());
+        assert_eq!(q.finish(&1, &"objects"), [&34]);
+        assert_eq!(q.dequeue(), Some((34, (), 10)));
+        assert_eq!(q.finish(&0, &"objects").len(), 32);
+        for _ in 0..32 {
+            assert_eq!(q.dequeue().unwrap().2, 2);
+        }
         assert!(q.is_empty());
     }
 
