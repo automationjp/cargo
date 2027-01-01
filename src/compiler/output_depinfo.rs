@@ -2,7 +2,7 @@
 //! See [`output_depinfo`] for more.
 
 use std::collections::BTreeSet;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use cargo_util::collections::HashSet;
@@ -149,10 +149,13 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
         None => None,
     };
     let basedir = basedir.as_deref();
-    let deps = deps
-        .iter()
-        .map(|f| render_filename(f, basedir))
-        .collect::<CargoResult<Vec<_>>>()?;
+    // Render the common part of the rule once, including make's space escapes.
+    let mut prerequisites = String::from(":");
+    for dep in deps {
+        prerequisites.push(' ');
+        prerequisites.push_str(&render_filename(dep, basedir)?);
+    }
+    prerequisites.push('\n');
 
     for output in build_runner.outputs(unit)?.iter().filter(|o| {
         !matches!(
@@ -165,26 +168,16 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
             if success {
                 let target_fn = render_filename(link_dst, basedir)?;
 
-                // If nothing changed don't recreate the file which could alter
-                // its mtime
-                if let Ok(previous) = fingerprint::parse_rustc_dep_info(&output_path) {
-                    if previous
-                        .files
-                        .iter()
-                        .map(|(path, _checksum)| path)
-                        .eq(deps.iter().map(Path::new))
-                    {
-                        continue;
-                    }
+                // Compare exactly what Cargo writes. Parsing as rustc dep-info would
+                // unescape spaces and discard the target on the left of the colon.
+                if paths::read_bytes(&output_path).is_ok_and(|old| {
+                    old.strip_prefix(target_fn.as_bytes()) == Some(prerequisites.as_bytes())
+                }) {
+                    continue;
                 }
-
-                // Otherwise write it all out
-                let mut outfile = BufWriter::new(paths::create(output_path)?);
-                write!(outfile, "{}:", target_fn)?;
-                for dep in &deps {
-                    write!(outfile, " {}", dep)?;
-                }
-                writeln!(outfile)?;
+                let mut outfile = paths::create(output_path)?;
+                outfile.write_all(target_fn.as_bytes())?;
+                outfile.write_all(prerequisites.as_bytes())?;
 
             // dep-info generation failed, so delete output file. This will
             // usually cause the build system to always rerun the build

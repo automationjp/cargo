@@ -827,3 +827,34 @@ fn normalized_dep_info_base_with_spaces() {
     let target = p.bin("foo").display().to_string().replace(' ', "\\ ");
     assert_eq!(deps, format!("{target}: main.rs with\\ space.txt\n"));
 }
+
+#[cargo_test]
+fn unchanged_escaped_dependency_preserves_timestamp() {
+    let p = project()
+        .file(
+            "src/main.rs",
+            r#"fn main() { let _ = include_str!("with space.txt"); }"#,
+        )
+        .file("src/with space.txt", "input")
+        .build();
+    p.cargo("build").run();
+    let path = p.bin("foo").with_extension("d");
+    assert!(p.read_file(&path).contains("with\\ space.txt"));
+    // Avoid relying on clock granularity when builds finish close together.
+    filetime::set_file_mtime(&path, FileTime::from_unix_time(1_000_000_000, 0)).unwrap();
+    let stamp = path.metadata().unwrap().modified().unwrap();
+    p.cargo("build").run();
+    assert_eq!(stamp, path.metadata().unwrap().modified().unwrap());
+}
+
+#[cargo_test]
+fn stale_dep_info_target_is_replaced() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    p.cargo("build").run();
+    let path = p.bin("foo").with_extension("d");
+    let expected = p.read_file(&path);
+    let (_, deps) = expected.split_once(": ").unwrap();
+    std::fs::write(&path, format!("stale: {deps}")).unwrap();
+    p.cargo("build").run();
+    assert_eq!(p.read_file(&path), expected);
+}
