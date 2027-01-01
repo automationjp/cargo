@@ -181,7 +181,7 @@ struct DrainState<'gctx> {
     messages: Arc<Queue<Message>>,
     /// Diagnostic deduplication support.
     diag_dedupe: DiagDedupe<'gctx>,
-    /// Count of warnings, used to print a summary after the job succeeds
+    /// Warning summaries retained only until each job's final completion.
     warning_count: HashMap<JobId, WarningCount>,
     active: HashMap<JobId, Unit>,
     compiled: HashSet<PackageId>,
@@ -219,7 +219,7 @@ struct DrainState<'gctx> {
 }
 
 /// Count of warnings, used to print a summary after the job succeeds
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct WarningCount {
     /// total number of warnings
     pub total: usize,
@@ -709,14 +709,12 @@ impl<'gctx> DrainState<'gctx> {
                         trace!("end: {:?}", id);
                         self.finished += 1;
                         let unit = self.active.remove(&id).unwrap();
-                        // An error could add an entry for a `Unit`
-                        // with 0 warnings but having fixable
-                        // warnings be disallowed
+                        // Consume the summary only on final completion. An error
+                        // can create an entry with zero warnings; discard it too.
                         let count = self
                             .warning_count
-                            .get(&id)
-                            .filter(|count| 0 < count.total)
-                            .cloned();
+                            .remove(&id)
+                            .filter(|count| count.total > 0);
                         if let Some(count) = count {
                             let denied_warnings =
                                 warning_handling == WarningHandling::Deny && 0 < count.lints;
